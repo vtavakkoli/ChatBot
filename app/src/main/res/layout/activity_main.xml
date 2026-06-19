@@ -161,6 +161,18 @@
             android:textColor="@color/white"
             android:textSize="16sp" />
 
+
+        <Button
+            android:id="@+id/settingsButton"
+            android:layout_width="match_parent"
+            android:layout_height="58dp"
+            android:layout_marginTop="12dp"
+            android:background="@drawable/bg_secondary_button"
+            android:text="Chat Settings"
+            android:textAllCaps="false"
+            android:textColor="@color/primary_dark"
+            android:textSize="16sp" />
+
         <Button
             android:id="@+id/chatButton"
             android:layout_width="match_parent"
@@ -171,7 +183,7 @@
             android:drawablePadding="10dp"
             android:text="Start Local Model Chat"
             android:textAllCaps="false"
-            android:textColor="@color/white"
+            android:textColor="@color/primary_dark"
             android:textSize="16sp" />
 
         <TextView

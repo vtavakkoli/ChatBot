@@ -1,32 +1,33 @@
 package ai.chatbot.litert;
 
 import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.graphics.Typeface;
+import android.text.SpannableString;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
+import android.text.TextPaint;
 import android.text.method.LinkMovementMethod;
 import android.text.style.BackgroundColorSpan;
+import android.text.style.ClickableSpan;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.StyleSpan;
 import android.text.style.TypefaceSpan;
-import android.text.style.URLSpan;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
-import android.widget.ArrayAdapter;
 import android.widget.Button;
-import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
-import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -41,15 +42,12 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class ChatActivity extends AppCompatActivity {
-    private static final String PREFS_NAME = "local_model_chat";
-    private static final String KEY_LAST_MODEL_PATH = "last_model_path";
     private static final int MAX_LOCAL_PROMPT_CHARS = 3200;
     private static final int MAX_SEARCH_CONTEXT_CHARS = 2000;
     private static final int MAX_RETRY_CONTEXT_CHARS = 900;
@@ -59,31 +57,32 @@ public class ChatActivity extends AppCompatActivity {
     private final LiteRtGemmaClient llmClient = new LiteRtGemmaClient();
     private final InternetSearchClient searchClient = new InternetSearchClient();
 
-    private Spinner localModelSpinner;
-    private ArrayAdapter<String> modelAdapter;
     private TextView modelStatusText;
     private LinearLayout messageContainer;
     private EditText questionInput;
-    private Button refreshLocalButton;
-    private Button loadSelectedButton;
+    private Button settingsButton;
     private Button sendButton;
     private ProgressBar progressBar;
     private ScrollView chatScrollView;
-    private CheckBox searchCheckBox;
-    private CheckBox gpuCheckBox;
-    private CheckBox showReasoningCheckBox;
-    private CheckBox formatCodeCheckBox;
 
     private final List<ModelInfo> localModels = new ArrayList<>();
     private String loadedModelPath = "";
+    private boolean loadedUseGpu = false;
+    private boolean modelLoadInProgress = false;
 
     private static class BotOutput {
         final String answer;
         final InternetSearchClient.SearchResult searchResult;
+        final String runStats;
 
         BotOutput(String answer, InternetSearchClient.SearchResult searchResult) {
+            this(answer, searchResult, "");
+        }
+
+        BotOutput(String answer, InternetSearchClient.SearchResult searchResult, String runStats) {
             this.answer = answer;
             this.searchResult = searchResult;
+            this.runStats = runStats == null ? "" : runStats;
         }
     }
 
@@ -109,6 +108,16 @@ public class ChatActivity extends AppCompatActivity {
         }
     }
 
+    private static class SpanResult {
+        final SpannableString text;
+        final boolean hasLinks;
+
+        SpanResult(SpannableString text, boolean hasLinks) {
+            this.text = text;
+            this.hasLinks = hasLinks;
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -121,26 +130,15 @@ public class ChatActivity extends AppCompatActivity {
             return insets;
         });
 
-        localModelSpinner = findViewById(R.id.localModelSpinner);
         modelStatusText = findViewById(R.id.modelStatusText);
         messageContainer = findViewById(R.id.messageContainer);
         questionInput = findViewById(R.id.questionInput);
-        refreshLocalButton = findViewById(R.id.refreshLocalButton);
-        loadSelectedButton = findViewById(R.id.loadSelectedButton);
+        settingsButton = findViewById(R.id.settingsButton);
         sendButton = findViewById(R.id.sendButton);
         progressBar = findViewById(R.id.progressBar);
         chatScrollView = findViewById(R.id.chatScrollView);
-        searchCheckBox = findViewById(R.id.searchCheckBox);
-        gpuCheckBox = findViewById(R.id.gpuCheckBox);
-        showReasoningCheckBox = findViewById(R.id.showReasoningCheckBox);
-        formatCodeCheckBox = findViewById(R.id.formatCodeCheckBox);
 
-        modelAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, new ArrayList<>());
-        modelAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        localModelSpinner.setAdapter(modelAdapter);
-
-        refreshLocalButton.setOnClickListener(view -> loadLocalModelList());
-        loadSelectedButton.setOnClickListener(view -> loadSelectedModel());
+        settingsButton.setOnClickListener(view -> startActivity(new Intent(this, SettingsActivity.class)));
         sendButton.setOnClickListener(view -> askQuestion());
 
         questionInput.setOnEditorActionListener((textView, actionId, keyEvent) -> {
@@ -151,8 +149,8 @@ public class ChatActivity extends AppCompatActivity {
             return false;
         });
 
-        addBotMessage("Open Model Repository, download a small .litertlm model, then return here and load it. For current questions, keep Agentic internet search checked so the app opens web links and adds their content to the model context.", null);
-        loadLocalModelList();
+        addBotMessage("Welcome. I will load your selected local model automatically when this chat opens. Use Settings to choose the model, GPU, internet search, recency, maximum results, and formatting options.", null);
+        loadLocalModelList(true);
     }
 
     @Override
@@ -162,82 +160,97 @@ public class ChatActivity extends AppCompatActivity {
         super.onDestroy();
     }
 
-    private void loadLocalModelList() {
+    private void loadLocalModelList(boolean autoLoad) {
         localModels.clear();
         localModels.addAll(LocalModelStore.listLocalModels(this));
-        modelAdapter.clear();
-        for (ModelInfo model : localModels) {
-            modelAdapter.add(model.shortName() + "\n" + model.localPath);
-        }
-        modelAdapter.notifyDataSetChanged();
 
         if (localModels.isEmpty()) {
-            modelStatusText.setText("No local .litertlm model found. Open Model Repository and download a model below 1 GB first.\nFolder:\n" +
-                    LocalModelStore.modelsDirectory(this).getAbsolutePath());
-            loadSelectedButton.setEnabled(false);
+            loadedModelPath = "";
+            modelStatusText.setText("No local .litertlm model found. Open Model Repository and download a model first.");
+            setLoading(false);
             sendButton.setEnabled(false);
             return;
         }
 
-        loadSelectedButton.setEnabled(true);
-        sendButton.setEnabled(true);
-        selectLastModelIfAvailable();
-        modelStatusText.setText("Select a local model and tap Load selected model.\nLocal repository:\n" +
-                LocalModelStore.modelsDirectory(this).getAbsolutePath());
+        if (autoLoad) {
+            loadConfiguredModelIfNeeded();
+        } else if (loadedModelPath == null || loadedModelPath.isEmpty()) {
+            modelStatusText.setText("Local model found. Open chat again or tap Settings to choose the model.");
+        }
     }
 
-    private void selectLastModelIfAvailable() {
-        String lastPath = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(KEY_LAST_MODEL_PATH, "");
-        if (lastPath == null || lastPath.isEmpty()) return;
-        for (int i = 0; i < localModels.size(); i++) {
-            if (lastPath.equals(localModels.get(i).localPath)) {
-                localModelSpinner.setSelection(i);
-                return;
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (modelStatusText != null) {
+            loadLocalModelList(true);
+        }
+    }
+
+    private ModelInfo configuredOrFirstModel() {
+        if (localModels.isEmpty()) return null;
+        String savedPath = ChatSettings.getLastModelPath(this);
+        if (savedPath != null && !savedPath.trim().isEmpty()) {
+            for (ModelInfo model : localModels) {
+                if (savedPath.equals(model.localPath) && model.localPath != null && new File(model.localPath).exists()) {
+                    return model;
+                }
             }
         }
+        return localModels.get(0);
     }
 
-    private ModelInfo selectedLocalModel() {
-        int index = localModelSpinner.getSelectedItemPosition();
-        if (index < 0 || index >= localModels.size()) return null;
-        return localModels.get(index);
-    }
+    private void loadConfiguredModelIfNeeded() {
+        if (modelLoadInProgress) return;
 
-    private void loadSelectedModel() {
-        ModelInfo model = selectedLocalModel();
+        ModelInfo model = configuredOrFirstModel();
         if (model == null || model.localPath == null) {
+            loadedModelPath = "";
             modelStatusText.setText("No local model selected.");
+            setLoading(false);
             return;
         }
+
         File file = new File(model.localPath);
         if (!file.exists()) {
-            modelStatusText.setText("Selected model file does not exist anymore:\n" + model.localPath);
-            loadLocalModelList();
+            loadedModelPath = "";
+            modelStatusText.setText("Saved model was not found. Open Settings and choose another model.");
+            setLoading(false);
             return;
         }
 
+        boolean useGpu = ChatSettings.isGpuEnabled(this);
+        if (model.localPath.equals(loadedModelPath) && loadedUseGpu == useGpu) {
+            modelStatusText.setText("Ready: " + model.fileName + settingsSummary());
+            setLoading(false);
+            return;
+        }
+
+        modelLoadInProgress = true;
         setLoading(true);
-        modelStatusText.setText("Loading model from filesystem:\n" + model.localPath);
-        boolean useGpu = gpuCheckBox.isChecked();
+        modelStatusText.setText("Loading local model: " + model.fileName + (useGpu ? " with GPU" : " with CPU"));
+
         executor.execute(() -> {
             String message;
+            boolean success = false;
             try {
                 llmClient.load(getApplicationContext(), model.localPath, useGpu);
                 loadedModelPath = model.localPath;
-                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                        .edit()
-                        .putString(KEY_LAST_MODEL_PATH, loadedModelPath)
-                        .apply();
-                message = "Model loaded successfully:\n" + model.fileName;
+                loadedUseGpu = useGpu;
+                ChatSettings.setLastModelPath(getApplicationContext(), loadedModelPath);
+                message = "Ready: " + model.fileName + settingsSummary();
+                success = true;
             } catch (Exception error) {
                 loadedModelPath = "";
-                message = "Could not load model:\n" + safeMessage(error);
+                message = "Could not load model: " + safeMessage(error) + "\nOpen Settings to choose another model or disable GPU.";
             }
+            boolean finalSuccess = success;
             String finalMessage = message;
             mainHandler.post(() -> {
+                modelLoadInProgress = false;
                 modelStatusText.setText(finalMessage);
                 setLoading(false);
+                sendButton.setEnabled(finalSuccess);
             });
         });
     }
@@ -248,69 +261,111 @@ public class ChatActivity extends AppCompatActivity {
             questionInput.setError("Please write a question");
             return;
         }
-        ModelInfo selected = selectedLocalModel();
+
+        ModelInfo selected = configuredOrFirstModel();
         if (selected == null || selected.localPath == null || !new File(selected.localPath).exists()) {
             addBotMessage("No local model is available. Open Model Repository and download one first.", null);
             return;
         }
 
+        if (modelLoadInProgress || loadedModelPath == null || loadedModelPath.isEmpty()) {
+            addBotMessage("The local model is still loading. Please send your question after the status shows Ready.", null);
+            loadConfiguredModelIfNeeded();
+            return;
+        }
+
         String modelPath = selected.localPath;
-        boolean useGpu = gpuCheckBox.isChecked();
-        boolean useSearch = searchCheckBox.isChecked();
+        boolean useGpu = ChatSettings.isGpuEnabled(this);
+        if (!modelPath.equals(loadedModelPath) || loadedUseGpu != useGpu) {
+            addBotMessage("Settings changed. I am loading the selected model now. Send the question again when the status shows Ready.", null);
+            loadConfiguredModelIfNeeded();
+            return;
+        }
+
+        boolean useSearch = ChatSettings.isSearchEnabled(this);
+        InternetSearchClient.SearchOptions searchOptions = new InternetSearchClient.SearchOptions(
+                ChatSettings.getMaxResults(this),
+                ChatSettings.getRecentCode(this)
+        );
         questionInput.setText("");
         addUserMessage(question);
         setLoading(true);
 
         executor.execute(() -> {
             BotOutput output;
+            long searchMs = 0L;
             try {
-                if (!modelPath.equals(loadedModelPath)) {
-                    llmClient.load(getApplicationContext(), modelPath, useGpu);
-                    loadedModelPath = modelPath;
+                InternetSearchClient.SearchResult searchResult;
+                if (useSearch) {
+                    long searchStarted = System.nanoTime();
+                    searchResult = searchClient.search(
+                            question,
+                            searchOptions,
+                            status -> postStatus(status)
+                    );
+                    searchMs = Math.max(1L, (System.nanoTime() - searchStarted) / 1_000_000L);
+                } else {
+                    postStatus("Internet search disabled. Generating local answer...");
+                    searchResult = new InternetSearchClient.SearchResult("Internet search disabled by user.", "Internet search disabled.", false);
                 }
 
-                InternetSearchClient.SearchResult searchResult = useSearch
-                        ? searchClient.search(question)
-                        : new InternetSearchClient.SearchResult("Internet search disabled by user.", "Internet search disabled.", false);
-
+                postStatus("Building local model prompt...");
                 String prompt = buildPrompt(question, searchResult, useSearch);
-                String answer;
+                LiteRtGemmaClient.GenerationResult generation;
+                boolean retriedWithCompressedPrompt = false;
                 try {
-                    answer = llmClient.generate(getApplicationContext(), modelPath, prompt, useGpu);
+                    postStatus("Generating answer locally...");
+                    generation = llmClient.generateWithStats(getApplicationContext(), modelPath, prompt, useGpu);
                 } catch (Exception firstError) {
                     if (isInputTooLongError(firstError)) {
+                        retriedWithCompressedPrompt = true;
+                        postStatus("Prompt too long. Retrying with compressed context...");
                         String retryPrompt = buildRetryPrompt(question, searchResult, useSearch);
-                        answer = llmClient.generate(getApplicationContext(), modelPath, retryPrompt, useGpu);
-                        if (answer != null && !answer.trim().isEmpty()) {
-                            answer = answer.trim() + "\n\n_Note: Web context was automatically compressed because this local model has a small input limit._";
-                        }
+                        generation = llmClient.generateWithStats(getApplicationContext(), modelPath, retryPrompt, useGpu);
                     } else {
                         throw firstError;
                     }
+                }
+
+                String answer = generation.text;
+                if (retriedWithCompressedPrompt && answer != null && !answer.trim().isEmpty()) {
+                    answer = answer.trim() + "\n\n_Note: Web context was automatically compressed because this local model has a small input limit._";
                 }
                 if (answer == null || answer.trim().isEmpty()) {
                     answer = "The local model returned an empty answer.";
                     if (searchResult.hasUsefulResults) answer += "\n\nSearch results were found, but the local model could not answer. Try a shorter question or a model with a larger context window.";
                 }
-                output = new BotOutput(answer.trim(), searchResult);
+
+                String runStats = buildRunStats(useSearch, searchOptions, searchMs, generation, retriedWithCompressedPrompt);
+                output = new BotOutput(answer.trim(), searchResult, runStats);
             } catch (Exception error) {
                 output = new BotOutput("Could not answer with the selected local model.\nReason: " + friendlyModelError(error), null);
             }
 
             BotOutput finalOutput = output;
             mainHandler.post(() -> {
-                addBotMessage(finalOutput.answer, finalOutput.searchResult);
+                addBotMessage(finalOutput.answer, finalOutput.searchResult, finalOutput.runStats);
+                if (!finalOutput.runStats.trim().isEmpty()) {
+                    modelStatusText.setText("Done. " + firstLine(finalOutput.runStats));
+                }
                 setLoading(false);
             });
         });
+    }
+
+    private String settingsSummary() {
+        String search = ChatSettings.isSearchEnabled(this)
+                ? " · Search " + ChatSettings.getMaxResults(this) + ", " + ChatSettings.describeRecent(this)
+                : " · Search off";
+        return search;
     }
 
     private String buildPrompt(String question, InternetSearchClient.SearchResult searchResult, boolean useSearch) {
         if (useSearch) {
             String context = limitText(searchResult.contextForPrompt, MAX_SEARCH_CONTEXT_CHARS);
             String prompt = "Answer using the compressed agentic web context. " +
-                    "The app searched DuckDuckGo, checked up to 10 links, and kept only relevant snippets because the local model has a small input limit. " +
-                    "Use source labels exactly like [S1], [S2]. If evidence is weak, say so. " +
+                    "The app searched DuckDuckGo, checked the user-selected number of links, and kept only relevant snippets because the local model has a small input limit. " +
+                    "Use source numbers like [1], [2]. If evidence is weak, say so. " +
                     "Do not output <think> tags. Return only the final answer. " +
                     "Use fenced Markdown code blocks for code. Keep it short.\n\n" +
                     "WEB CONTEXT:\n" + context + "\n\n" +
@@ -326,7 +381,7 @@ public class ChatActivity extends AppCompatActivity {
 
     private String buildRetryPrompt(String question, InternetSearchClient.SearchResult searchResult, boolean useSearch) {
         if (useSearch) {
-            return "Answer shortly using this very small web context. Cite [S1] if useful. " +
+            return "Answer shortly using this very small web context. Cite [1] if useful. " +
                     "No <think> tags.\n\n" +
                     limitText(searchResult.contextForPrompt, MAX_RETRY_CONTEXT_CHARS) +
                     "\n\nQuestion: " + limitText(question, 350) +
@@ -347,24 +402,28 @@ public class ChatActivity extends AppCompatActivity {
     }
 
     private void addBotMessage(String rawMessage, InternetSearchClient.SearchResult searchResult) {
+        addBotMessage(rawMessage, searchResult, "");
+    }
+
+    private void addBotMessage(String rawMessage, InternetSearchClient.SearchResult searchResult, String runStats) {
         ChatParts parts = splitThinking(rawMessage == null ? "" : rawMessage);
-        if (!parts.thinking.isEmpty() && showReasoningCheckBox.isChecked()) {
+        if (!parts.thinking.isEmpty() && ChatSettings.isShowReasoningEnabled(this)) {
             addMessageCard("Model thinking", parts.thinking, R.drawable.bg_think_message, Gravity.START, true);
         }
         String answer = parts.answer.isEmpty() ? rawMessage : parts.answer;
-        addMessageCard("Bot", answer, R.drawable.bg_bot_message, Gravity.START, false, searchResult);
+        addMessageCard("Bot", answer, R.drawable.bg_bot_message, Gravity.START, false);
 
         if (searchResult != null) {
             String title = searchResult.hasUsefulResults ? "Web sources used" : "Web search status";
-            addMessageCard(title, searchResult.displayText, R.drawable.bg_sources_message, Gravity.START, true, searchResult);
+            addMessageCard(title, searchResult.displayText, R.drawable.bg_sources_message, Gravity.START, true);
+        }
+
+        if (runStats != null && !runStats.trim().isEmpty()) {
+            addMessageCard("Run statistics", runStats, R.drawable.bg_sources_message, Gravity.START, true);
         }
     }
 
     private void addMessageCard(String label, String body, int backgroundRes, int gravity, boolean secondary) {
-        addMessageCard(label, body, backgroundRes, gravity, secondary, null);
-    }
-
-    private void addMessageCard(String label, String body, int backgroundRes, int gravity, boolean secondary, InternetSearchClient.SearchResult searchResult) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(gravity);
@@ -400,11 +459,11 @@ public class ChatActivity extends AppCompatActivity {
 
         String safeBody = body == null || body.trim().isEmpty() ? "No content." : body.trim();
         boolean isThinking = label.toLowerCase(Locale.US).contains("thinking");
-        boolean shouldFormatCode = formatCodeCheckBox == null || formatCodeCheckBox.isChecked();
+        boolean shouldFormatCode = ChatSettings.isCodeFormattingEnabled(this);
         if (shouldFormatCode) {
-            renderFormattedMessage(bubble, safeBody, secondary, isThinking, searchResult);
+            renderFormattedMessage(bubble, safeBody, secondary, isThinking);
         } else {
-            TextView text = createPlainTextView(safeBody, secondary, isThinking, searchResult);
+            TextView text = createPlainTextView(safeBody, secondary, isThinking);
             bubble.addView(text);
         }
 
@@ -413,7 +472,7 @@ public class ChatActivity extends AppCompatActivity {
         chatScrollView.post(() -> chatScrollView.fullScroll(View.FOCUS_DOWN));
     }
 
-    private void renderFormattedMessage(LinearLayout bubble, String body, boolean secondary, boolean isThinking, InternetSearchClient.SearchResult searchResult) {
+    private void renderFormattedMessage(LinearLayout bubble, String body, boolean secondary, boolean isThinking) {
         List<MessageSegment> segments = splitCodeBlocks(body);
         boolean added = false;
         for (MessageSegment segment : segments) {
@@ -423,15 +482,15 @@ public class ChatActivity extends AppCompatActivity {
             if (segment.code) {
                 bubble.addView(createCodeBlockView(text, segment.language));
             } else {
-                bubble.addView(createPlainTextView(text, secondary, isThinking, searchResult));
+                bubble.addView(createPlainTextView(text, secondary, isThinking));
             }
         }
         if (!added) {
-            bubble.addView(createPlainTextView("No content.", secondary, isThinking, searchResult));
+            bubble.addView(createPlainTextView("No content.", secondary, isThinking));
         }
     }
 
-    private TextView createPlainTextView(String body, boolean secondary, boolean isThinking, InternetSearchClient.SearchResult searchResult) {
+    private TextView createPlainTextView(String body, boolean secondary, boolean isThinking) {
         TextView text = new TextView(this);
         text.setTextSize(secondary ? 13 : 15);
         text.setTextColor(ContextCompat.getColor(this, R.color.text_primary));
@@ -440,13 +499,10 @@ public class ChatActivity extends AppCompatActivity {
         if (isThinking) {
             text.setTypeface(Typeface.MONOSPACE);
         }
-
-        SpannableStringBuilder richText = applyRichTextSpans(body, searchResult);
-        text.setText(richText);
-        if (hasClickableLinks(richText)) {
+        SpanResult spanResult = applyInlineCodeAndMarkdownLinks(body);
+        text.setText(spanResult.text);
+        if (spanResult.hasLinks) {
             text.setMovementMethod(LinkMovementMethod.getInstance());
-            text.setLinksClickable(true);
-            // Selectable TextViews often consume link taps. Keep linked source cards tap-friendly.
             text.setTextIsSelectable(false);
         } else {
             text.setTextIsSelectable(true);
@@ -551,77 +607,79 @@ public class ChatActivity extends AppCompatActivity {
         return segments;
     }
 
-    private SpannableStringBuilder applyRichTextSpans(String text, InternetSearchClient.SearchResult searchResult) {
-        SpannableStringBuilder spannable = replaceMarkdownLinksWithClickableText(text == null ? "" : text);
-        applySourceCitationLinks(spannable, searchResult);
-        applyInlineCodeSpans(spannable);
-        return spannable;
+
+    private SpanResult applyInlineCodeAndMarkdownLinks(String rawText) {
+        String input = rawText == null ? "" : rawText;
+        SpannableStringBuilder builder = new SpannableStringBuilder();
+        List<int[]> codeRanges = new ArrayList<>();
+        boolean hasLinks = false;
+
+        Pattern linkPattern = Pattern.compile("\\[([^\\]\\n]{1,180})\\]\\((https?://[^\\s)]+)\\)");
+        Matcher linkMatcher = linkPattern.matcher(input);
+        int cursor = 0;
+        while (linkMatcher.find()) {
+            appendWithInlineCodeTracking(builder, input.substring(cursor, linkMatcher.start()), codeRanges);
+            int start = builder.length();
+            String label = linkMatcher.group(1).trim();
+            String url = linkMatcher.group(2).trim();
+            builder.append(label.isEmpty() ? "Open source" : label);
+            int end = builder.length();
+            builder.setSpan(new ClickableSpan() {
+                @Override
+                public void onClick(View widget) {
+                    openWebPage(url);
+                }
+
+                @Override
+                public void updateDrawState(TextPaint ds) {
+                    super.updateDrawState(ds);
+                    ds.setUnderlineText(true);
+                    ds.setColor(ContextCompat.getColor(ChatActivity.this, R.color.primary));
+                }
+            }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            hasLinks = true;
+            cursor = linkMatcher.end();
+        }
+        appendWithInlineCodeTracking(builder, input.substring(cursor), codeRanges);
+
+        SpannableString spannable = new SpannableString(builder);
+        for (int[] range : codeRanges) {
+            applyInlineCodeStyle(spannable, range[0], range[1]);
+        }
+        return new SpanResult(spannable, hasLinks);
     }
 
-    private SpannableStringBuilder replaceMarkdownLinksWithClickableText(String raw) {
-        String input = raw == null ? "" : raw;
-        SpannableStringBuilder out = new SpannableStringBuilder();
-        Pattern markdownLinkPattern = Pattern.compile(
-                "\\[([^\\]\\n]{1,160})\\]\\((?:<([^>\\n]+)>|((?:https?://)[^\\s\\n]+))\\)"
-        );
-        Matcher matcher = markdownLinkPattern.matcher(input);
+    private void appendWithInlineCodeTracking(SpannableStringBuilder builder, String text, List<int[]> codeRanges) {
+        String value = text == null ? "" : text;
+        Pattern codePattern = Pattern.compile("`([^`\\n]+)`");
+        Matcher matcher = codePattern.matcher(value);
         int cursor = 0;
         while (matcher.find()) {
-            out.append(input, cursor, matcher.start());
-            int start = out.length();
-            String label = matcher.group(1).trim();
-            String url = firstNonEmpty(matcher.group(2), matcher.group(3)).trim();
-            // Some old/plain Markdown links can include the final ')' in the captured URL.
-            if (url.endsWith(")") && matcher.group(2) == null) {
-                url = url.substring(0, url.length() - 1);
-            }
-            out.append(label.isEmpty() ? "open source" : label);
-            int end = out.length();
-            out.setSpan(new URLSpan(url), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            builder.append(value, cursor, matcher.start());
+            int start = builder.length();
+            builder.append(value, matcher.start(), matcher.end());
+            int end = builder.length();
+            codeRanges.add(new int[]{start, end});
             cursor = matcher.end();
         }
-        out.append(input, cursor, input.length());
-        return out;
+        builder.append(value.substring(cursor));
     }
 
-    private String firstNonEmpty(String... values) {
-        if (values == null) return "";
-        for (String value : values) {
-            if (value != null && !value.trim().isEmpty()) return value;
+    private void applyInlineCodeStyle(SpannableString spannable, int start, int end) {
+        if (start < 0 || end > spannable.length() || start >= end) return;
+        spannable.setSpan(new TypefaceSpan("monospace"), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        spannable.setSpan(new StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        spannable.setSpan(new BackgroundColorSpan(ContextCompat.getColor(this, R.color.inline_code_bg)), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        spannable.setSpan(new ForegroundColorSpan(ContextCompat.getColor(this, R.color.code_text)), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+    }
+
+    private void openWebPage(String url) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            startActivity(intent);
+        } catch (Exception error) {
+            Toast.makeText(this, "Could not open source link", Toast.LENGTH_SHORT).show();
         }
-        return "";
-    }
-
-    private void applySourceCitationLinks(SpannableStringBuilder spannable, InternetSearchClient.SearchResult searchResult) {
-        if (searchResult == null) return;
-        Map<String, String> sourceLinks = searchResult.sourceLinksByLabel();
-        if (sourceLinks.isEmpty()) return;
-
-        Matcher matcher = Pattern.compile("\\[(S\\d+|I\\d+)\\]").matcher(spannable.toString());
-        while (matcher.find()) {
-            String label = matcher.group(1);
-            String url = sourceLinks.get(label);
-            if (url == null || url.trim().isEmpty()) continue;
-            spannable.setSpan(new URLSpan(url), matcher.start(), matcher.end(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            spannable.setSpan(new StyleSpan(Typeface.BOLD), matcher.start(), matcher.end(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            spannable.setSpan(new ForegroundColorSpan(ContextCompat.getColor(this, R.color.primary)), matcher.start(), matcher.end(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        }
-    }
-
-    private void applyInlineCodeSpans(SpannableStringBuilder spannable) {
-        Matcher matcher = Pattern.compile("`([^`\\n]+)`").matcher(spannable.toString());
-        while (matcher.find()) {
-            int start = matcher.start();
-            int end = matcher.end();
-            spannable.setSpan(new TypefaceSpan("monospace"), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            spannable.setSpan(new StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            spannable.setSpan(new BackgroundColorSpan(ContextCompat.getColor(this, R.color.inline_code_bg)), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            spannable.setSpan(new ForegroundColorSpan(ContextCompat.getColor(this, R.color.code_text)), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        }
-    }
-
-    private boolean hasClickableLinks(SpannableStringBuilder spannable) {
-        return spannable.getSpans(0, spannable.length(), URLSpan.class).length > 0;
     }
 
     private void copyToClipboard(String code) {
@@ -663,9 +721,53 @@ public class ChatActivity extends AppCompatActivity {
 
     private void setLoading(boolean loading) {
         progressBar.setVisibility(loading ? View.VISIBLE : View.GONE);
-        sendButton.setEnabled(!loading && !localModels.isEmpty());
-        loadSelectedButton.setEnabled(!loading && !localModels.isEmpty());
-        refreshLocalButton.setEnabled(!loading);
+        boolean modelReady = loadedModelPath != null && !loadedModelPath.isEmpty() && !modelLoadInProgress;
+        sendButton.setEnabled(!loading && !localModels.isEmpty() && modelReady);
+        settingsButton.setEnabled(!loading);
+    }
+
+    private void postStatus(String message) {
+        if (message == null || message.trim().isEmpty()) return;
+        mainHandler.post(() -> modelStatusText.setText(message.trim()));
+    }
+
+    private String buildRunStats(
+            boolean useSearch,
+            InternetSearchClient.SearchOptions searchOptions,
+            long searchMs,
+            LiteRtGemmaClient.GenerationResult generation,
+            boolean retriedWithCompressedPrompt
+    ) {
+        StringBuilder stats = new StringBuilder();
+        if (useSearch) {
+            stats.append("Search: max results ").append(searchOptions.maxResults)
+                    .append(", ").append(searchOptions.describeTimeLimit())
+                    .append(", ").append(formatSeconds(searchMs)).append(" s\n");
+        } else {
+            stats.append("Search: disabled\n");
+        }
+        if (generation != null) {
+            stats.append("Generation: ")
+                    .append(generation.estimatedOutputTokens).append(" estimated output tokens, ")
+                    .append(formatSeconds(generation.elapsedMs)).append(" s, ")
+                    .append(String.format(Locale.US, "%.2f", generation.tokensPerSecond))
+                    .append(" token/s");
+        }
+        if (retriedWithCompressedPrompt) {
+            stats.append("\nRetry: compressed context was used after an input-token-limit error.");
+        }
+        stats.append("\nNote: token count is estimated from returned text because LiteRT-LM does not expose exact token counts here.");
+        return stats.toString().trim();
+    }
+
+    private String formatSeconds(long elapsedMs) {
+        return String.format(Locale.US, "%.2f", elapsedMs / 1000.0);
+    }
+
+    private String firstLine(String value) {
+        if (value == null) return "";
+        int index = value.indexOf('\n');
+        return index >= 0 ? value.substring(0, index) : value;
     }
 
     private boolean isInputTooLongError(Exception error) {

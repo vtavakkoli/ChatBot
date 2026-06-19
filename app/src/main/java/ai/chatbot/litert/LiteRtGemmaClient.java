@@ -30,12 +30,40 @@ public class LiteRtGemmaClient {
     private String loadedModelPath;
     private boolean loadedGpuMode;
 
+    public static class GenerationResult {
+        public final String text;
+        public final int estimatedOutputTokens;
+        public final long elapsedMs;
+        public final double tokensPerSecond;
+
+        GenerationResult(String text, int estimatedOutputTokens, long elapsedMs) {
+            this.text = text == null ? "" : text.trim();
+            this.estimatedOutputTokens = Math.max(0, estimatedOutputTokens);
+            this.elapsedMs = Math.max(0, elapsedMs);
+            this.tokensPerSecond = this.elapsedMs > 0
+                    ? this.estimatedOutputTokens / (this.elapsedMs / 1000.0)
+                    : 0.0;
+        }
+    }
+
     public synchronized void load(
             Context context,
             String modelPath,
             boolean useGpu
     ) throws Exception {
         ensureEngine(context, modelPath, useGpu);
+    }
+
+    public synchronized GenerationResult generateWithStats(
+            Context context,
+            String modelPath,
+            String prompt,
+            boolean useGpu
+    ) throws Exception {
+        long started = System.nanoTime();
+        String text = generate(context, modelPath, prompt, useGpu);
+        long elapsedMs = Math.max(1L, (System.nanoTime() - started) / 1_000_000L);
+        return new GenerationResult(text, estimateTokenCount(text), elapsedMs);
     }
 
     public synchronized String generate(
@@ -75,6 +103,14 @@ public class LiteRtGemmaClient {
                 }
             }
         }
+    }
+
+    private static int estimateTokenCount(String value) {
+        String text = value == null ? "" : value.trim();
+        if (text.isEmpty()) return 0;
+        int byChars = (int) Math.ceil(text.length() / 4.0);
+        int byWords = text.split("\\s+").length;
+        return Math.max(1, Math.max(byChars, byWords));
     }
 
     private synchronized void ensureEngine(Context context, String modelPath, boolean useGpu) {

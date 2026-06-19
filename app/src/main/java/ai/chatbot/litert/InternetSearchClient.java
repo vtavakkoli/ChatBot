@@ -54,7 +54,6 @@ public class InternetSearchClient {
         public final String displayText;
         public final boolean hasUsefulResults;
         public final List<ImageSource> imageSources;
-        public final List<SourceLink> sourceLinks;
 
         /**
          * If non-empty, this is a deterministic answer produced from structured data
@@ -64,47 +63,19 @@ public class InternetSearchClient {
         public final String directAnswer;
 
         public SearchResult(String contextForPrompt, String displayText, boolean hasUsefulResults) {
-            this(contextForPrompt, displayText, hasUsefulResults, new ArrayList<ImageSource>(), "", new ArrayList<SourceLink>());
+            this(contextForPrompt, displayText, hasUsefulResults, new ArrayList<ImageSource>(), "");
         }
 
         public SearchResult(String contextForPrompt, String displayText, boolean hasUsefulResults, List<ImageSource> imageSources) {
-            this(contextForPrompt, displayText, hasUsefulResults, imageSources, "", new ArrayList<SourceLink>());
+            this(contextForPrompt, displayText, hasUsefulResults, imageSources, "");
         }
 
         public SearchResult(String contextForPrompt, String displayText, boolean hasUsefulResults, List<ImageSource> imageSources, String directAnswer) {
-            this(contextForPrompt, displayText, hasUsefulResults, imageSources, directAnswer, new ArrayList<SourceLink>());
-        }
-
-        public SearchResult(String contextForPrompt, String displayText, boolean hasUsefulResults, List<ImageSource> imageSources, String directAnswer, List<SourceLink> sourceLinks) {
             this.contextForPrompt = contextForPrompt;
             this.displayText = displayText;
             this.hasUsefulResults = hasUsefulResults;
             this.imageSources = imageSources == null ? new ArrayList<ImageSource>() : imageSources;
             this.directAnswer = directAnswer == null ? "" : directAnswer;
-            this.sourceLinks = sourceLinks == null ? new ArrayList<SourceLink>() : sourceLinks;
-        }
-
-        public Map<String, String> sourceLinksByLabel() {
-            Map<String, String> links = new LinkedHashMap<>();
-            for (SourceLink sourceLink : sourceLinks) {
-                if (sourceLink == null || sourceLink.label.isEmpty() || sourceLink.url.isEmpty()) continue;
-                links.put(sourceLink.label, sourceLink.url);
-            }
-            return links;
-        }
-    }
-
-    public static class SourceLink {
-        public final String label;
-        public final String title;
-        public final String url;
-        public final String sourceType;
-
-        SourceLink(String label, String title, String url, String sourceType) {
-            this.label = clean(label);
-            this.title = clean(title);
-            this.url = clean(url);
-            this.sourceType = clean(sourceType);
         }
     }
 
@@ -123,6 +94,39 @@ public class InternetSearchClient {
             this.altText = clean(altText);
             this.captionOrNearbyText = clean(captionOrNearbyText);
             this.score = score;
+        }
+    }
+
+    public interface StatusCallback {
+        void onStatus(String status);
+    }
+
+    public static class SearchOptions {
+        public final int maxResults;
+        /**
+         * Same meaning as DDGS timelimit: d=day, w=week, m=month, y=year, empty=no limit.
+         */
+        public final String timelimit;
+
+        public SearchOptions() {
+            this(10, "");
+        }
+
+        public SearchOptions(int maxResults, String timelimit) {
+            this.maxResults = clamp(maxResults, 1, 30);
+            this.timelimit = normalizeTimelimit(timelimit);
+        }
+
+        public boolean hasTimeLimit() {
+            return !timelimit.isEmpty();
+        }
+
+        public String describeTimeLimit() {
+            if (timelimit.equals("d")) return "past day";
+            if (timelimit.equals("w")) return "past week";
+            if (timelimit.equals("m")) return "past month";
+            if (timelimit.equals("y")) return "past year";
+            return "no time limit";
         }
     }
 
@@ -192,8 +196,7 @@ public class InternetSearchClient {
             a.append(label).append(": ").append(price);
             if (!currency.isEmpty()) a.append(" ").append(currency);
             if (!timestamp.isEmpty()) a.append(" (latest available timestamp: ").append(timestamp).append(")");
-            if (!provider.isEmpty()) a.append(". Source: ").append(provider).append(" [S1].");
-            else a.append(". Source: [S1].");
+            if (!provider.isEmpty()) a.append(". Source: ").append(provider).append(".");
             a.append(" Market data may be delayed.");
             return clean(a.toString());
         }
@@ -212,6 +215,11 @@ public class InternetSearchClient {
     }
 
     public SearchResult search(String query) throws Exception {
+        return search(query, new SearchOptions(), null);
+    }
+
+    public SearchResult search(String query, SearchOptions options, StatusCallback callback) throws Exception {
+        SearchOptions opts = options == null ? new SearchOptions() : options;
         String q = clean(query);
         List<String> debug = new ArrayList<>();
         List<SearchItem> items = new ArrayList<>();
@@ -220,73 +228,172 @@ public class InternetSearchClient {
             return new SearchResult("No query was provided.", "No query was provided.", false);
         }
 
+        int candidateLimit = Math.min(40, Math.max(8, opts.maxResults * 3));
+        int maxOpenedLinks = Math.min(12, Math.max(1, opts.maxResults));
+        int maxTopChunks = Math.max(1, opts.maxResults);
+        int maxTopImages = Math.min(MAX_TOP_IMAGES, Math.max(1, opts.maxResults));
+
+        notifyStatus(callback, "Search: preparing query \"" + shorten(q, 70) + "\" (max results " + opts.maxResults + ", " + opts.describeTimeLimit() + ")");
+        if (opts.hasTimeLimit()) debug.add("time filter requested: " + opts.describeTimeLimit());
+
+        notifyStatus(callback, "Search: checking structured sources");
         MarketQuote directQuote = tryAddMarketQuote(q, items, debug);
 
-        // Do normal web/image RAG too, but for quote questions the structured quote wins.
-        tryAddDuckDuckGoLite(q, items, debug);
-        tryAddDuckDuckGoInstant(q, items, debug);
-        if (looksCurrentQuestion(q) || countLinks(items) < 5) tryAddGoogleNews(q, items, debug);
+        notifyStatus(callback, "Search: querying DuckDuckGo HTML text search");
+        tryAddDuckDuckGoHtml(q, items, debug, opts, candidateLimit);
 
-        List<SearchItem> unique = dedupe(items, MAX_CANDIDATES);
-        fetchPagesAndBuildEvidence(q, unique, debug);
+        if (countLinks(items) < Math.min(5, opts.maxResults)) {
+            notifyStatus(callback, "Search: DuckDuckGo HTML returned few results; trying Lite fallback");
+            tryAddDuckDuckGoLite(q, items, debug, opts, candidateLimit);
+        }
 
-        List<TextChunk> topChunks = rankChunks(unique);
-        List<ImageSource> topImages = rankImages(unique);
+        notifyStatus(callback, "Search: checking DuckDuckGo instant answers");
+        tryAddDuckDuckGoInstant(q, items, debug, candidateLimit);
 
-        if (topChunks.isEmpty()) addSnippetFallbackChunks(q, unique, topChunks);
+        if (opts.hasTimeLimit() || looksCurrentQuestion(q) || countLinks(items) < 5) {
+            notifyStatus(callback, "Search: checking Google News RSS");
+            tryAddGoogleNews(q, items, debug, opts, Math.max(3, Math.min(candidateLimit, opts.maxResults + 4)));
+        }
+
+        List<SearchItem> unique = rankSearchItems(dedupe(items, candidateLimit), q);
+        notifyStatus(callback, "Search: found " + unique.size() + " ranked candidate sources; opening up to " + maxOpenedLinks + " pages");
+        fetchPagesAndBuildEvidence(q, unique, debug, maxOpenedLinks, callback);
+
+        notifyStatus(callback, "Search: ranking evidence and preparing citations");
+        List<TextChunk> topChunks = rankChunks(unique, maxTopChunks);
+        List<ImageSource> topImages = rankImages(unique, maxTopImages);
+
+        if (topChunks.isEmpty()) addSnippetFallbackChunks(q, unique, topChunks, maxTopChunks);
         boolean ok = !topChunks.isEmpty() || !topImages.isEmpty();
         if (!ok) {
             String notes = debug.isEmpty() ? "No useful public web evidence was retrieved." : join(debug, "; ");
+            notifyStatus(callback, "Search: finished without useful evidence");
             return new SearchResult("WEB RAG FAILED. " + notes, "Web/image RAG failed. " + notes, false);
         }
 
         String directAnswer = directQuote == null ? "" : directQuote.answer();
-        List<SourceLink> sourceLinks = buildSourceLinks(topChunks, topImages);
+        notifyStatus(callback, "Search: ready with " + topChunks.size() + " text source(s) and " + topImages.size() + " image source(s)");
         return new SearchResult(
                 buildPromptContext(q, topChunks, topImages, debug, directAnswer),
-                buildDisplayText(topChunks, topImages, debug, directAnswer),
+                buildDisplayText(topChunks, topImages, debug, directAnswer, opts),
                 true,
                 topImages,
-                directAnswer,
-                sourceLinks
+                directAnswer
         );
     }
 
-    private void tryAddDuckDuckGoLite(String query, List<SearchItem> items, List<String> debug) {
+    private void tryAddDuckDuckGoHtml(String query, List<SearchItem> items, List<String> debug, SearchOptions options, int maxItems) {
         try {
-            String url = "https://lite.duckduckgo.com/lite/?q=" + URLEncoder.encode(query, StandardCharsets.UTF_8.name());
-            String html = downloadText(url, "text/html,*/*", 420000).text;
-            Pattern p = Pattern.compile("(?is)<a[^>]*class=[\"'][^\"']*result-link[^\"']*[\"'][^>]*href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>");
-            Matcher m = p.matcher(html);
-            int found = 0;
-            while (m.find() && found < 14) {
-                String href = normalizeDuckDuckGoUrl(m.group(1));
-                String title = stripHtml(m.group(2));
-                String tail = html.substring(m.end(), Math.min(html.length(), m.end() + 1800));
-                String snippet = stripHtml(extractFirst(tail, "(?is)<td[^>]*class=[\"'][^\"']*result-snippet[^\"']*[\"'][^>]*>(.*?)</td>"));
-                if (isFetchableUrl(href) && !title.isEmpty() && !looksLikeNavigation(title)) {
-                    items.add(new SearchItem(title, snippet, href, "DuckDuckGo Lite"));
-                    found++;
-                }
+            // DDGS uses DuckDuckGo's HTML endpoint with a POST payload. It is more stable
+            // than scraping the modern JavaScript page and usually gives cleaner text results.
+            String payload = "q=" + URLEncoder.encode(query, StandardCharsets.UTF_8.name()) +
+                    "&b=&l=" + URLEncoder.encode("wt-wt", StandardCharsets.UTF_8.name()) +
+                    "&kl=" + URLEncoder.encode("wt-wt", StandardCharsets.UTF_8.name());
+            if (options != null && options.hasTimeLimit()) {
+                payload += "&df=" + URLEncoder.encode(options.timelimit, StandardCharsets.UTF_8.name());
             }
+            String html = downloadPostText(
+                    "https://html.duckduckgo.com/html/",
+                    payload,
+                    "text/html,application/xhtml+xml,*/*",
+                    520000
+            ).text;
+            int found = parseDuckDuckGoTextResults(html, "DuckDuckGo HTML", items, maxItems);
             if (found == 0) {
-                Pattern fb = Pattern.compile("(?is)<a[^>]+href=[\"']([^\"']*uddg=[^\"']+)[\"'][^>]*>(.*?)</a>");
-                Matcher fm = fb.matcher(html);
-                while (fm.find() && found < 14) {
-                    String href = normalizeDuckDuckGoUrl(fm.group(1));
-                    String title = stripHtml(fm.group(2));
-                    if (isFetchableUrl(href) && !title.isEmpty() && !looksLikeNavigation(title)) {
-                        items.add(new SearchItem(title, "", href, "DuckDuckGo Lite"));
-                        found++;
-                    }
-                }
+                debug.add("DuckDuckGo HTML returned no parseable results");
+            }
+        } catch (Exception e) {
+            debug.add("DuckDuckGo HTML failed: " + e.getClass().getSimpleName());
+        }
+    }
+
+    private void tryAddDuckDuckGoLite(String query, List<SearchItem> items, List<String> debug, SearchOptions options, int maxItems) {
+        try {
+            String url = "https://lite.duckduckgo.com/lite/?q=" + URLEncoder.encode(query, StandardCharsets.UTF_8.name()) + duckDuckGoTimeParam(options);
+            String html = downloadText(url, "text/html,*/*", 420000).text;
+            int found = parseDuckDuckGoTextResults(html, "DuckDuckGo Lite", items, maxItems);
+            if (found == 0) {
+                debug.add("DuckDuckGo Lite returned no parseable results");
             }
         } catch (Exception e) {
             debug.add("DuckDuckGo Lite failed: " + e.getClass().getSimpleName());
         }
     }
 
-    private void tryAddDuckDuckGoInstant(String query, List<SearchItem> items, List<String> debug) {
+    private int parseDuckDuckGoTextResults(String html, String source, List<SearchItem> items, int maxItems) {
+        if (html == null || html.isEmpty()) return 0;
+        int before = items.size();
+        Set<String> seen = new LinkedHashSet<>();
+        for (SearchItem existing : items) {
+            if (!existing.url.isEmpty()) seen.add(normalizeKeyUrl(existing.url));
+        }
+
+        // DDGS extracts each result from a div whose class contains "body",
+        // then reads h2 text, the first link href, and anchor/snippet text.
+        Pattern bodyBlock = Pattern.compile("(?is)<div[^>]+class=[\"'][^\"']*body[^\"']*[\"'][^>]*>(.*?)</div>");
+        Matcher bm = bodyBlock.matcher(html);
+        while (bm.find() && items.size() - before < maxItems) {
+            addDuckDuckGoBodyBlock(bm.group(1), source, items, seen);
+        }
+
+        Pattern primary = Pattern.compile("(?is)<a[^>]+class=[\"'][^\"']*(?:result__a|result-link)[^\"']*[\"'][^>]+href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>");
+        Matcher m = primary.matcher(html);
+        while (m.find() && items.size() - before < maxItems) {
+            addDuckDuckGoMatch(html, m.end(), m.group(1), m.group(2), source, items, seen);
+        }
+
+        if (items.size() == before) {
+            Pattern fallback = Pattern.compile("(?is)<a[^>]+href=[\"']([^\"']*(?:uddg=|duckduckgo\\.com/l/|https?://)[^\"']+)[\"'][^>]*>(.*?)</a>");
+            Matcher fm = fallback.matcher(html);
+            while (fm.find() && items.size() - before < maxItems) {
+                addDuckDuckGoMatch(html, fm.end(), fm.group(1), fm.group(2), source, items, seen);
+            }
+        }
+
+        return items.size() - before;
+    }
+
+    private void addDuckDuckGoBodyBlock(String block, String source, List<SearchItem> items, Set<String> seen) {
+        if (block == null || block.isEmpty()) return;
+        String href = normalizeDuckDuckGoUrl(firstNonEmpty(
+                extractFirst(block, "(?is)<a[^>]+href=[\"']([^\"']+)[\"']"),
+                extractFirst(block, "(?is)<a[^>]+class=[\"'][^\"']*result__a[^\"']*[\"'][^>]+href=[\"']([^\"']+)[\"']")
+        ));
+        String title = stripHtml(firstNonEmpty(
+                extractFirst(block, "(?is)<h2[^>]*>(.*?)</h2>"),
+                extractFirst(block, "(?is)<a[^>]+class=[\"'][^\"']*(?:result__a|result-link)[^\"']*[\"'][^>]*>(.*?)</a>")
+        ));
+        String snippet = stripHtml(firstNonEmpty(
+                extractFirst(block, "(?is)<a[^>]*class=[\"'][^\"']*result__snippet[^\"']*[\"'][^>]*>(.*?)</a>"),
+                extractFirst(block, "(?is)<div[^>]*class=[\"'][^\"']*result__snippet[^\"']*[\"'][^>]*>(.*?)</div>"),
+                block
+        ));
+        if (snippet.equals(title)) snippet = "";
+        addSearchItemIfNew(title, removeUrls(snippet), href, source, items, seen);
+    }
+
+    private void addSearchItemIfNew(String title, String snippet, String href, String source, List<SearchItem> items, Set<String> seen) {
+        if (!isFetchableUrl(href) || title.isEmpty() || looksLikeNavigation(title)) return;
+        String key = normalizeKeyUrl(href);
+        if (!seen.add(key)) return;
+        items.add(new SearchItem(title, snippet, href, source));
+    }
+
+    private void addDuckDuckGoMatch(String html, int anchorEnd, String rawHref, String rawTitle, String source, List<SearchItem> items, Set<String> seen) {
+        String href = normalizeDuckDuckGoUrl(rawHref);
+        String title = stripHtml(rawTitle);
+        if (!isFetchableUrl(href) || title.isEmpty() || looksLikeNavigation(title)) return;
+        String tail = html.substring(anchorEnd, Math.min(html.length(), anchorEnd + 2600));
+        String snippet = stripHtml(firstNonEmpty(
+                extractFirst(tail, "(?is)<a[^>]*class=[\"'][^\"']*result__snippet[^\"']*[\"'][^>]*>(.*?)</a>"),
+                extractFirst(tail, "(?is)<div[^>]*class=[\"'][^\"']*result__snippet[^\"']*[\"'][^>]*>(.*?)</div>"),
+                extractFirst(tail, "(?is)<td[^>]*class=[\"'][^\"']*result-snippet[^\"']*[\"'][^>]*>(.*?)</td>"),
+                extractFirst(tail, "(?is)<span[^>]*class=[\"'][^\"']*result__snippet[^\"']*[\"'][^>]*>(.*?)</span>")
+        ));
+        addSearchItemIfNew(title, removeUrls(snippet), href, source, items, seen);
+    }
+
+    private void tryAddDuckDuckGoInstant(String query, List<SearchItem> items, List<String> debug, int maxItems) {
         try {
             String url = "https://api.duckduckgo.com/?q=" + URLEncoder.encode(query, StandardCharsets.UTF_8.name()) + "&format=json&no_html=1&skip_disambig=0";
             JSONObject json = new JSONObject(downloadText(url, "application/json,*/*", 300000).text);
@@ -299,43 +406,42 @@ public class InternetSearchClient {
                 item.chunks.add(new TextChunk(item, abs, 900));
                 items.add(item);
             }
-            flattenRelatedTopics(json.optJSONArray("RelatedTopics"), items, 0);
+            flattenRelatedTopics(json.optJSONArray("RelatedTopics"), items, 0, maxItems);
         } catch (Exception e) {
             debug.add("DuckDuckGo API failed: " + e.getClass().getSimpleName());
         }
     }
 
-    private void flattenRelatedTopics(JSONArray arr, List<SearchItem> out, int depth) {
-        if (arr == null || depth > 2 || out.size() >= MAX_CANDIDATES) return;
-        for (int i = 0; i < arr.length() && out.size() < MAX_CANDIDATES; i++) {
+    private void flattenRelatedTopics(JSONArray arr, List<SearchItem> out, int depth, int maxItems) {
+        if (arr == null || depth > 2 || out.size() >= maxItems) return;
+        for (int i = 0; i < arr.length() && out.size() < maxItems; i++) {
             JSONObject obj = arr.optJSONObject(i);
             if (obj == null) continue;
             String text = obj.optString("Text", "");
             String url = obj.optString("FirstURL", "");
             if (!text.trim().isEmpty()) out.add(new SearchItem(titleFromText(text), text, url, "DuckDuckGo RelatedTopic"));
-            flattenRelatedTopics(obj.optJSONArray("Topics"), out, depth + 1);
+            flattenRelatedTopics(obj.optJSONArray("Topics"), out, depth + 1, maxItems);
         }
     }
 
-    private void tryAddGoogleNews(String query, List<SearchItem> items, List<String> debug) {
+    private void tryAddGoogleNews(String query, List<SearchItem> items, List<String> debug, SearchOptions options, int maxItems) {
         try {
-            String newsQuery = looksCurrentQuestion(query) ? query + " when:7d" : query;
+            String newsQuery = googleNewsQuery(query, options);
             String url = "https://news.google.com/rss/search?q=" + URLEncoder.encode(newsQuery, StandardCharsets.UTF_8.name()) + "&hl=en-US&gl=US&ceid=US:en";
             String xml = downloadText(url, "application/rss+xml,application/xml,text/xml,*/*", 260000).text;
             Matcher m = Pattern.compile("(?is)<item>(.*?)</item>").matcher(xml);
             int found = 0;
-            while (m.find() && found < 8) {
+            while (m.find() && found < maxItems) {
                 String block = m.group(1);
                 String title = xmlTag(block, "title");
-                String link = normalizeNewsUrl(xmlTag(block, "link"));
+                String link = xmlTag(block, "link");
                 String desc = removeUrls(stripHtml(xmlTag(block, "description")));
                 String date = xmlTag(block, "pubDate");
                 if (!title.isEmpty()) {
                     String cleanTitle = stripHtml(title);
                     // For live price queries, old prediction articles are harmful evidence.
                     if (looksCurrentQuestion(query) && looksStaleNewsTitle(cleanTitle)) continue;
-                    // Keep the complete RSS link. Cropping this URL breaks Google News article links.
-                    items.add(new SearchItem(cleanTitle, clean(desc + " " + date), link, "Google News RSS"));
+                    items.add(new SearchItem(cleanTitle, clean(desc + " " + date), shorten(link, 180), "Google News RSS"));
                     found++;
                 }
             }
@@ -467,17 +573,18 @@ public class InternetSearchClient {
         return null;
     }
 
-    private void fetchPagesAndBuildEvidence(String query, List<SearchItem> items, List<String> debug) {
+    private void fetchPagesAndBuildEvidence(String query, List<SearchItem> items, List<String> debug, int maxOpenedLinks, StatusCallback callback) {
         List<String> terms = queryTerms(query);
         int opened = 0;
         for (SearchItem item : items) {
-            if (opened >= MAX_OPENED_LINKS) break;
+            if (opened >= maxOpenedLinks) break;
             if (!isFetchableUrl(item.url)) continue;
             if (item.source.equals("Structured market quote")) continue;
             if (item.source.equals("Google News RSS")) continue;
             if (!item.chunks.isEmpty() && item.fetchStatus.equals("instant answer")) continue;
 
             opened++;
+            notifyStatus(callback, "Search: opening page " + opened + "/" + maxOpenedLinks + " - " + shorten(item.title, 55));
             try {
                 DownloadResult r = downloadText(item.url, "text/html,application/xhtml+xml,application/xml,text/plain,*/*", MAX_DOWNLOAD_CHARS);
                 item.finalUrl = r.finalUrl;
@@ -581,7 +688,7 @@ public class InternetSearchClient {
         return images;
     }
 
-    private List<TextChunk> rankChunks(List<SearchItem> items) {
+    private List<TextChunk> rankChunks(List<SearchItem> items, int maxChunks) {
         List<TextChunk> all = new ArrayList<>();
         Set<String> seen = new HashSet<>();
         for (SearchItem item : items) {
@@ -593,11 +700,11 @@ public class InternetSearchClient {
         Collections.sort(all, new Comparator<TextChunk>() {
             public int compare(TextChunk a, TextChunk b) { return Double.compare(b.score, a.score); }
         });
-        if (all.size() > MAX_TOP_CHUNKS) return new ArrayList<>(all.subList(0, MAX_TOP_CHUNKS));
+        if (all.size() > maxChunks) return new ArrayList<>(all.subList(0, maxChunks));
         return all;
     }
 
-    private List<ImageSource> rankImages(List<SearchItem> items) {
+    private List<ImageSource> rankImages(List<SearchItem> items, int maxImages) {
         List<ImageSource> all = new ArrayList<>();
         Set<String> seen = new HashSet<>();
         for (SearchItem item : items) {
@@ -608,17 +715,40 @@ public class InternetSearchClient {
         Collections.sort(all, new Comparator<ImageSource>() {
             public int compare(ImageSource a, ImageSource b) { return Double.compare(b.score, a.score); }
         });
-        if (all.size() > MAX_TOP_IMAGES) return new ArrayList<>(all.subList(0, MAX_TOP_IMAGES));
+        if (all.size() > maxImages) return new ArrayList<>(all.subList(0, maxImages));
         return all;
     }
 
-    private void addSnippetFallbackChunks(String query, List<SearchItem> items, List<TextChunk> out) {
+    private List<SearchItem> rankSearchItems(List<SearchItem> items, String query) {
+        List<String> terms = queryTerms(query);
+        List<SearchItem> ranked = new ArrayList<>(items);
+        Collections.sort(ranked, new Comparator<SearchItem>() {
+            public int compare(SearchItem a, SearchItem b) {
+                return Double.compare(candidateScore(b, terms, query), candidateScore(a, terms, query));
+            }
+        });
+        return ranked;
+    }
+
+    private double candidateScore(SearchItem item, List<String> terms, String query) {
+        String text = clean(item.title + " " + item.snippet);
+        double score = scoreText(text, item.title, terms, query);
+        if (item.source.contains("Structured")) score += 1000;
+        if (item.source.contains("Instant")) score += 4;
+        if (item.source.contains("DuckDuckGo HTML")) score += 1.2;
+        if (item.source.contains("DuckDuckGo Lite")) score += 0.8;
+        if (item.source.contains("Google News")) score += looksCurrentQuestion(query) ? 1.0 : -0.4;
+        if (!item.snippet.isEmpty()) score += 0.3;
+        return score;
+    }
+
+    private void addSnippetFallbackChunks(String query, List<SearchItem> items, List<TextChunk> out, int maxChunks) {
         List<String> terms = queryTerms(query);
         for (SearchItem item : items) {
             String evidence = clean(item.title + ". " + item.snippet);
             if (evidence.length() < 30) continue;
             out.add(new TextChunk(item, evidence, scoreText(evidence, item.title, terms, query)));
-            if (out.size() >= MAX_TOP_CHUNKS) break;
+            if (out.size() >= maxChunks) break;
         }
     }
 
@@ -659,62 +789,42 @@ public class InternetSearchClient {
         return p.toString().trim();
     }
 
-    private String buildDisplayText(List<TextChunk> chunks, List<ImageSource> images, List<String> debug, String directAnswer) {
-        StringBuilder d = new StringBuilder("Web RAG: structured data → search → open pages → extract text/images → chunk → rank.\n\n");
+    private String buildDisplayText(List<TextChunk> chunks, List<ImageSource> images, List<String> debug, String directAnswer, SearchOptions options) {
+        StringBuilder d = new StringBuilder("Web RAG: structured data → search → open pages → extract text/images → chunk → rank.\n");
+        d.append("Search settings: max results ").append(options.maxResults).append(", ").append(options.describeTimeLimit()).append(".\n\n");
         if (!clean(directAnswer).isEmpty()) {
             d.append("DIRECT ANSWER: ").append(directAnswer).append("\n\n");
         }
         int i = 1;
         for (TextChunk c : chunks) {
-            String url = sourceUrl(c.item);
-            String title = c.item.title.isEmpty() ? "Untitled source" : c.item.title;
-            d.append("[S").append(i).append("] ").append(markdownLink(title, url)).append("\n");
+            String url = c.item.finalUrl.isEmpty() ? c.item.url : c.item.finalUrl;
+            String label = c.item.title.isEmpty() ? "Untitled source" : c.item.title;
+            d.append("S").append(i).append(". ");
+            if (!url.isEmpty()) {
+                d.append("[").append(escapeMarkdownLinkText(label)).append("](").append(url).append(")");
+            } else {
+                d.append(label);
+            }
+            d.append("\n");
             d.append("   ").append(c.item.source).append(" · ").append(c.item.fetchStatus).append(" · score ").append(String.format(Locale.US, "%.2f", c.score)).append("\n");
             d.append("   ").append(shorten(c.text, 230)).append("\n");
             i++;
         }
         int j = 1;
         for (ImageSource img : images) {
-            String title = img.pageTitle.isEmpty() ? "Image evidence" : "Image evidence from " + img.pageTitle;
-            d.append("\n[I").append(j).append("] ").append(markdownLink(title, img.pageUrl)).append("\n");
+            String pageLabel = img.pageTitle.isEmpty() ? "source page" : img.pageTitle;
+            d.append("\nI").append(j).append(". Image evidence from ");
+            if (!img.pageUrl.isEmpty()) {
+                d.append("[").append(escapeMarkdownLinkText(pageLabel)).append("](").append(img.pageUrl).append(")");
+            } else {
+                d.append(pageLabel);
+            }
+            d.append("\n");
             d.append("   score ").append(String.format(Locale.US, "%.2f", img.score)).append(" · ").append(shorten(clean(img.altText + ". " + img.captionOrNearbyText), 210)).append("\n");
-            if (!img.imageUrl.isEmpty()) d.append("   ").append(markdownLink("open image", img.imageUrl)).append("\n");
             j++;
         }
         if (!debug.isEmpty()) d.append("\nNotes: ").append(shorten(join(debug, "; "), 500));
         return d.toString().trim();
-    }
-
-    private List<SourceLink> buildSourceLinks(List<TextChunk> chunks, List<ImageSource> images) {
-        List<SourceLink> links = new ArrayList<>();
-        int i = 1;
-        for (TextChunk c : chunks) {
-            String url = sourceUrl(c.item);
-            String title = c.item.title.isEmpty() ? "Untitled source" : c.item.title;
-            if (!url.isEmpty()) links.add(new SourceLink("S" + i, title, url, c.item.source));
-            i++;
-        }
-        int j = 1;
-        for (ImageSource img : images) {
-            String pageUrl = safeClickableUrl(img.pageUrl.isEmpty() ? img.imageUrl : img.pageUrl);
-            String title = img.pageTitle.isEmpty() ? "Image evidence" : img.pageTitle;
-            if (!pageUrl.isEmpty()) links.add(new SourceLink("I" + j, title, pageUrl, "Image evidence"));
-            j++;
-        }
-        return links;
-    }
-
-    private String sourceUrl(SearchItem item) {
-        if (item == null) return "";
-        return safeClickableUrl(item.finalUrl.isEmpty() ? item.url : item.finalUrl);
-    }
-
-    private String markdownLink(String label, String url) {
-        String cleanLabel = clean(label).replace("[", "(").replace("]", ")");
-        String cleanUrl = safeClickableUrl(url);
-        if (cleanUrl.isEmpty()) return cleanLabel;
-        // Use angle-bracket Markdown URLs so long news links containing ')' are not parsed as cropped links.
-        return "[" + cleanLabel + "](<" + cleanUrl.replace(">", "%3E") + ">)";
     }
 
     private double scoreText(String text, String hint, List<String> terms, String fullQuery) {
@@ -770,6 +880,36 @@ public class InternetSearchClient {
         return terms;
     }
 
+    private void notifyStatus(StatusCallback callback, String status) {
+        if (callback != null && status != null && !status.trim().isEmpty()) {
+            callback.onStatus(status.trim());
+        }
+    }
+
+    private static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    private static String normalizeTimelimit(String value) {
+        String t = value == null ? "" : value.trim().toLowerCase(Locale.US);
+        if (t.equals("d") || t.equals("w") || t.equals("m") || t.equals("y")) return t;
+        return "";
+    }
+
+    private String duckDuckGoTimeParam(SearchOptions options) throws Exception {
+        if (options == null || !options.hasTimeLimit()) return "";
+        return "&df=" + URLEncoder.encode(options.timelimit, StandardCharsets.UTF_8.name());
+    }
+
+    private String googleNewsQuery(String query, SearchOptions options) {
+        String q = clean(query);
+        if (options != null && options.timelimit.equals("d")) return q + " when:1d";
+        if (options != null && options.timelimit.equals("w")) return q + " when:7d";
+        if (options != null && options.timelimit.equals("m")) return q + " when:31d";
+        if (options != null && options.timelimit.equals("y")) return q + " when:365d";
+        return looksCurrentQuestion(q) ? q + " when:7d" : q;
+    }
+
     private DownloadResult downloadText(String urlText, String accept, int maxChars) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(urlText).openConnection();
         c.setInstanceFollowRedirects(true);
@@ -780,6 +920,42 @@ public class InternetSearchClient {
         c.setRequestProperty("Accept", accept);
         c.setRequestProperty("Accept-Language", "en-US,en;q=0.9");
         c.setRequestProperty("Connection", "close");
+        int code = c.getResponseCode();
+        InputStream stream = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
+        if (stream == null) throw new IllegalStateException("HTTP " + code + " with empty response");
+        String contentType = c.getContentType() == null ? "" : c.getContentType();
+        Charset charset = charsetFromContentType(contentType);
+        BufferedReader r = new BufferedReader(new InputStreamReader(stream, charset));
+        StringBuilder sb = new StringBuilder();
+        String line;
+        while ((line = r.readLine()) != null) {
+            sb.append(line).append('\n');
+            if (sb.length() >= maxChars) break;
+        }
+        r.close();
+        String finalUrl = c.getURL() == null ? urlText : c.getURL().toString();
+        c.disconnect();
+        if (code < 200 || code >= 300) throw new IllegalStateException("HTTP " + code + ": " + shorten(sb.toString(), 120));
+        return new DownloadResult(sb.toString(), finalUrl, contentType);
+    }
+
+    private DownloadResult downloadPostText(String urlText, String payload, String accept, int maxChars) throws Exception {
+        byte[] body = payload == null ? new byte[0] : payload.getBytes(StandardCharsets.UTF_8);
+        HttpURLConnection c = (HttpURLConnection) new URL(urlText).openConnection();
+        c.setInstanceFollowRedirects(true);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(20000);
+        c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/125 Mobile Safari/537.36 WebRAGBot/2.1");
+        c.setRequestProperty("Accept", accept);
+        c.setRequestProperty("Accept-Language", "en-US,en;q=0.9");
+        c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
+        c.setRequestProperty("Content-Length", String.valueOf(body.length));
+        c.setRequestProperty("Connection", "close");
+        try (java.io.OutputStream outputStream = c.getOutputStream()) {
+            outputStream.write(body);
+        }
         int code = c.getResponseCode();
         InputStream stream = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
         if (stream == null) throw new IllegalStateException("HTTP " + code + " with empty response");
@@ -878,20 +1054,6 @@ public class InternetSearchClient {
     private static boolean looksCurrentQuestion(String q) {
         String l = q.toLowerCase(Locale.US);
         return containsAny(l, "latest", "today", "now", "current", "news", "price", "stock", "weather", "score", "2026", "2027", "breaking");
-    }
-
-    private static String normalizeNewsUrl(String href) {
-        String v = safeClickableUrl(href);
-        if (v.startsWith("//")) return "https:" + v;
-        return v;
-    }
-
-    private static String safeClickableUrl(String url) {
-        String v = decodeHtml(clean(url));
-        if (v.isEmpty()) return "";
-        // Do not shorten here: source links must remain complete and browser-openable.
-        v = v.replace(" ", "%20");
-        return v;
     }
 
     private static String normalizeDuckDuckGoUrl(String href) {
@@ -1028,6 +1190,10 @@ public class InternetSearchClient {
         String t = clean(title).toLowerCase(Locale.US);
         if (t.matches(".*\\b20(1[0-9]|2[0-5])\\b.*")) return true;
         return t.contains("prediction") || t.contains("forecast") || t.contains("key levels") || t.contains("limited upside");
+    }
+
+    private static String escapeMarkdownLinkText(String text) {
+        return clean(text).replace("[", "(").replace("]", ")").replace("\n", " ");
     }
 
     private static String removeUrls(String text) {

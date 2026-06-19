@@ -19,6 +19,10 @@
         <uses-native-library android:name="libOpenCL.so" android:required="false" />
 
         <activity
+            android:name=".SettingsActivity"
+            android:exported="false" />
+
+        <activity
             android:name=".ChatActivity"
             android:exported="false" />
 

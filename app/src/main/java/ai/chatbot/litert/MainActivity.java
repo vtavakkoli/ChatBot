@@ -34,9 +34,11 @@ public class MainActivity extends AppCompatActivity {
         appVersionText = findViewById(R.id.appVersionText);
         appVersionText.setText("Version " + getAppVersionName());
         Button repositoryButton = findViewById(R.id.repositoryButton);
+        Button settingsButton = findViewById(R.id.settingsButton);
         Button chatButton = findViewById(R.id.chatButton);
 
         repositoryButton.setOnClickListener(view -> startActivity(new Intent(this, RepositoryActivity.class)));
+        settingsButton.setOnClickListener(view -> startActivity(new Intent(this, SettingsActivity.class)));
         chatButton.setOnClickListener(view -> startActivity(new Intent(this, ChatActivity.class)));
     }
 
