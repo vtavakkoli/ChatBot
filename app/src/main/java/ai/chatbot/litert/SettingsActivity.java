@@ -30,6 +30,7 @@ public class SettingsActivity extends AppCompatActivity {
     private CheckBox showReasoningCheckBox;
     private CheckBox formatCodeCheckBox;
     private EditText maxResultsInput;
+    private EditText weatherLocationInput;
     private ArrayAdapter<String> modelAdapter;
 
     private final List<ModelInfo> localModels = new ArrayList<>();
@@ -54,6 +55,7 @@ public class SettingsActivity extends AppCompatActivity {
         showReasoningCheckBox = findViewById(R.id.showReasoningCheckBox);
         formatCodeCheckBox = findViewById(R.id.formatCodeCheckBox);
         maxResultsInput = findViewById(R.id.maxResultsInput);
+        weatherLocationInput = findViewById(R.id.weatherLocationInput);
         Button refreshLocalButton = findViewById(R.id.refreshLocalButton);
         Button saveButton = findViewById(R.id.saveSettingsButton);
         Button openChatButton = findViewById(R.id.openChatButton);
@@ -70,6 +72,14 @@ public class SettingsActivity extends AppCompatActivity {
         );
         recentAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         recentSpinner.setAdapter(recentAdapter);
+
+        weatherLocationInput.setOnEditorActionListener((textView, actionId, keyEvent) -> {
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                saveSettings(false);
+                return true;
+            }
+            return false;
+        });
 
         maxResultsInput.setOnEditorActionListener((textView, actionId, keyEvent) -> {
             if (actionId == EditorInfo.IME_ACTION_DONE) {
@@ -107,6 +117,7 @@ public class SettingsActivity extends AppCompatActivity {
         showReasoningCheckBox.setChecked(ChatSettings.isShowReasoningEnabled(this));
         formatCodeCheckBox.setChecked(ChatSettings.isCodeFormattingEnabled(this));
         maxResultsInput.setText(String.valueOf(ChatSettings.getMaxResults(this)));
+        weatherLocationInput.setText(ChatSettings.getDefaultWeatherLocation(this));
         recentSpinner.setSelection(ChatSettings.getRecentIndex(this));
     }
 
@@ -158,6 +169,7 @@ public class SettingsActivity extends AppCompatActivity {
         ChatSettings.setShowReasoningEnabled(this, showReasoningCheckBox.isChecked());
         ChatSettings.setCodeFormattingEnabled(this, formatCodeCheckBox.isChecked());
         ChatSettings.setMaxResults(this, readMaxResults());
+        ChatSettings.setDefaultWeatherLocation(this, weatherLocationInput.getText().toString());
         ChatSettings.setRecentCode(this, ChatSettings.recentCodeFromIndex(recentSpinner.getSelectedItemPosition()));
 
         maxResultsInput.setText(String.valueOf(ChatSettings.getMaxResults(this)));
@@ -186,7 +198,8 @@ public class SettingsActivity extends AppCompatActivity {
         String searchLine = ChatSettings.isSearchEnabled(this)
                 ? "Internet search on, max " + ChatSettings.getMaxResults(this) + ", " + ChatSettings.describeRecent(this)
                 : "Internet search off";
+        String weatherLine = "Weather default location: " + ChatSettings.getDefaultWeatherLocation(this);
         String runtimeLine = ChatSettings.isGpuEnabled(this) ? "Runtime: GPU" : "Runtime: CPU";
-        return "Saved. " + modelLine + "\n" + runtimeLine + "\n" + searchLine;
+        return "Saved. " + modelLine + "\n" + runtimeLine + "\n" + searchLine + "\n" + weatherLine;
     }
 }

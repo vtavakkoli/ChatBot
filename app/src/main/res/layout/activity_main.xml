@@ -170,7 +170,7 @@
             android:background="@drawable/bg_secondary_button"
             android:text="Chat Settings"
             android:textAllCaps="false"
-            android:textColor="@color/primary_dark"
+            android:textColor="@color/white"
             android:textSize="16sp" />
 
         <Button
@@ -183,7 +183,7 @@
             android:drawablePadding="10dp"
             android:text="Start Local Model Chat"
             android:textAllCaps="false"
-            android:textColor="@color/primary_dark"
+            android:textColor="@color/white"
             android:textSize="16sp" />
 
         <TextView

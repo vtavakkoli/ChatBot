@@ -283,9 +283,10 @@ public class ChatActivity extends AppCompatActivity {
         }
 
         boolean useSearch = ChatSettings.isSearchEnabled(this);
-        InternetSearchClient.SearchOptions searchOptions = new InternetSearchClient.SearchOptions(
+        InternetSearchClient.SearchOptions baseSearchOptions = new InternetSearchClient.SearchOptions(
                 ChatSettings.getMaxResults(this),
-                ChatSettings.getRecentCode(this)
+                ChatSettings.getRecentCode(this),
+                ChatSettings.getDefaultWeatherLocation(this)
         );
         questionInput.setText("");
         addUserMessage(question);
@@ -294,13 +295,39 @@ public class ChatActivity extends AppCompatActivity {
         executor.execute(() -> {
             BotOutput output;
             long searchMs = 0L;
+            long plannerMs = 0L;
+            LiteRtGemmaClient.GenerationResult plannerGeneration = null;
+            InternetSearchClient.SearchOptions effectiveSearchOptions = baseSearchOptions;
             try {
                 InternetSearchClient.SearchResult searchResult;
                 if (useSearch) {
+                    try {
+                        postStatus("Agent: planning which tool to use...");
+                        long plannerStarted = System.nanoTime();
+                        plannerGeneration = llmClient.generateWithStats(
+                                getApplicationContext(),
+                                modelPath,
+                                buildAgentPlannerPrompt(question),
+                                useGpu
+                        );
+                        plannerMs = Math.max(1L, (System.nanoTime() - plannerStarted) / 1_000_000L);
+                        String agentPlanHint = cleanAgentPlan(plannerGeneration.text);
+                        effectiveSearchOptions = new InternetSearchClient.SearchOptions(
+                                baseSearchOptions.maxResults,
+                                baseSearchOptions.timelimit,
+                                baseSearchOptions.defaultWeatherLocation,
+                                agentPlanHint
+                        );
+                    } catch (Exception plannerError) {
+                        postStatus("Agent planner unavailable; using deterministic planner...");
+                        effectiveSearchOptions = baseSearchOptions;
+                    }
+
                     long searchStarted = System.nanoTime();
+                    InternetSearchClient.SearchOptions finalSearchOptions = effectiveSearchOptions;
                     searchResult = searchClient.search(
                             question,
-                            searchOptions,
+                            finalSearchOptions,
                             status -> postStatus(status)
                     );
                     searchMs = Math.max(1L, (System.nanoTime() - searchStarted) / 1_000_000L);
@@ -309,35 +336,42 @@ public class ChatActivity extends AppCompatActivity {
                     searchResult = new InternetSearchClient.SearchResult("Internet search disabled by user.", "Internet search disabled.", false);
                 }
 
-                postStatus("Building local model prompt...");
-                String prompt = buildPrompt(question, searchResult, useSearch);
-                LiteRtGemmaClient.GenerationResult generation;
-                boolean retriedWithCompressedPrompt = false;
-                try {
-                    postStatus("Generating answer locally...");
-                    generation = llmClient.generateWithStats(getApplicationContext(), modelPath, prompt, useGpu);
-                } catch (Exception firstError) {
-                    if (isInputTooLongError(firstError)) {
-                        retriedWithCompressedPrompt = true;
-                        postStatus("Prompt too long. Retrying with compressed context...");
-                        String retryPrompt = buildRetryPrompt(question, searchResult, useSearch);
-                        generation = llmClient.generateWithStats(getApplicationContext(), modelPath, retryPrompt, useGpu);
-                    } else {
-                        throw firstError;
+                if (useSearch && searchResult != null && searchResult.directAnswer != null && !searchResult.directAnswer.trim().isEmpty()) {
+                    postStatus("Structured live data found. Returning deterministic answer...");
+                    String runStats = buildRunStats(useSearch, effectiveSearchOptions, searchMs, null, false, plannerGeneration, plannerMs)
+                            + "\nGeneration: skipped because structured live data was available.";
+                    output = new BotOutput(searchResult.directAnswer.trim(), searchResult, runStats);
+                } else {
+                    postStatus("Building local model prompt...");
+                    String prompt = buildPrompt(question, searchResult, useSearch);
+                    LiteRtGemmaClient.GenerationResult generation;
+                    boolean retriedWithCompressedPrompt = false;
+                    try {
+                        postStatus("Generating answer locally...");
+                        generation = llmClient.generateWithStats(getApplicationContext(), modelPath, prompt, useGpu);
+                    } catch (Exception firstError) {
+                        if (isInputTooLongError(firstError)) {
+                            retriedWithCompressedPrompt = true;
+                            postStatus("Prompt too long. Retrying with compressed context...");
+                            String retryPrompt = buildRetryPrompt(question, searchResult, useSearch);
+                            generation = llmClient.generateWithStats(getApplicationContext(), modelPath, retryPrompt, useGpu);
+                        } else {
+                            throw firstError;
+                        }
                     }
-                }
 
-                String answer = generation.text;
-                if (retriedWithCompressedPrompt && answer != null && !answer.trim().isEmpty()) {
-                    answer = answer.trim() + "\n\n_Note: Web context was automatically compressed because this local model has a small input limit._";
-                }
-                if (answer == null || answer.trim().isEmpty()) {
-                    answer = "The local model returned an empty answer.";
-                    if (searchResult.hasUsefulResults) answer += "\n\nSearch results were found, but the local model could not answer. Try a shorter question or a model with a larger context window.";
-                }
+                    String answer = generation.text;
+                    if (retriedWithCompressedPrompt && answer != null && !answer.trim().isEmpty()) {
+                        answer = answer.trim() + "\n\n_Note: Web context was automatically compressed because this local model has a small input limit._";
+                    }
+                    if (answer == null || answer.trim().isEmpty()) {
+                        answer = "The local model returned an empty answer.";
+                        if (searchResult.hasUsefulResults) answer += "\n\nSearch results were found, but the local model could not answer. Try a shorter question or a model with a larger context window.";
+                    }
 
-                String runStats = buildRunStats(useSearch, searchOptions, searchMs, generation, retriedWithCompressedPrompt);
-                output = new BotOutput(answer.trim(), searchResult, runStats);
+                    String runStats = buildRunStats(useSearch, effectiveSearchOptions, searchMs, generation, retriedWithCompressedPrompt, plannerGeneration, plannerMs);
+                    output = new BotOutput(answer.trim(), searchResult, runStats);
+                }
             } catch (Exception error) {
                 output = new BotOutput("Could not answer with the selected local model.\nReason: " + friendlyModelError(error), null);
             }
@@ -355,16 +389,42 @@ public class ChatActivity extends AppCompatActivity {
 
     private String settingsSummary() {
         String search = ChatSettings.isSearchEnabled(this)
-                ? " · Search " + ChatSettings.getMaxResults(this) + ", " + ChatSettings.describeRecent(this)
+                ? " · Search " + ChatSettings.getMaxResults(this) + ", " + ChatSettings.describeRecent(this) + " · Weather: " + ChatSettings.getDefaultWeatherLocation(this)
                 : " · Search off";
         return search;
+    }
+
+    private String buildAgentPlannerPrompt(String question) {
+        String prompt = "You are a tool planner for an Android local AI assistant. " +
+                "Return ONLY one compact JSON object. No markdown. No explanation. No <think>. " +
+                "Available tools: " +
+                "weather(location,date) for weather, rain, umbrella; " +
+                "currency(amount,from,to) for money conversion and exchange rates; " +
+                "market(symbol_or_asset,unit,currency) for stock, crypto, gold, silver prices; " +
+                "calculator(expression) for arithmetic; " +
+                "web_search(query) for general knowledge/news. " +
+                "Important examples: 'How much 100 euro to Czech money' => {\"tool\":\"currency\",\"amount\":100,\"from\":\"EUR\",\"to\":\"CZK\"}. " +
+                "'Should I take umbrella tomorrow?' => {\"tool\":\"weather\",\"date\":\"tomorrow\"}. " +
+                "'Tesla stock price' => {\"tool\":\"market\",\"symbol\":\"TSLA\"}. " +
+                "Question: " + limitText(question, 280);
+        return limitText(prompt, 900);
+    }
+
+    private String cleanAgentPlan(String raw) {
+        if (raw == null) return "";
+        String noThinking = raw.replaceAll("(?is)<think>.*?</think>", " ").replaceAll("(?i)</?think>", " ").trim();
+        Matcher json = Pattern.compile("(?s)\\{.*?\\}").matcher(noThinking);
+        if (json.find()) {
+            return limitText(json.group(), 500);
+        }
+        return limitText(noThinking, 500);
     }
 
     private String buildPrompt(String question, InternetSearchClient.SearchResult searchResult, boolean useSearch) {
         if (useSearch) {
             String context = limitText(searchResult.contextForPrompt, MAX_SEARCH_CONTEXT_CHARS);
-            String prompt = "Answer using the compressed agentic web context. " +
-                    "The app searched DuckDuckGo, checked the user-selected number of links, and kept only relevant snippets because the local model has a small input limit. " +
+            String prompt = "Answer using the compressed agentic tool/web context. " +
+                    "The app first planned the needed tool, used structured tools when possible, otherwise searched DuckDuckGo and kept only relevant snippets because the local model has a small input limit. " +
                     "Use source numbers like [1], [2]. If evidence is weak, say so. " +
                     "Do not output <think> tags. Return only the final answer. " +
                     "Use fenced Markdown code blocks for code. Keep it short.\n\n" +
@@ -736,10 +796,21 @@ public class ChatActivity extends AppCompatActivity {
             InternetSearchClient.SearchOptions searchOptions,
             long searchMs,
             LiteRtGemmaClient.GenerationResult generation,
-            boolean retriedWithCompressedPrompt
+            boolean retriedWithCompressedPrompt,
+            LiteRtGemmaClient.GenerationResult plannerGeneration,
+            long plannerMs
     ) {
         StringBuilder stats = new StringBuilder();
         if (useSearch) {
+            if (plannerGeneration != null) {
+                stats.append("Planner: ")
+                        .append(plannerGeneration.estimatedOutputTokens).append(" estimated output tokens, ")
+                        .append(formatSeconds(plannerMs > 0 ? plannerMs : plannerGeneration.elapsedMs)).append(" s, ")
+                        .append(String.format(Locale.US, "%.2f", plannerGeneration.tokensPerSecond))
+                        .append(" token/s\n");
+            } else {
+                stats.append("Planner: deterministic fallback\n");
+            }
             stats.append("Search: max results ").append(searchOptions.maxResults)
                     .append(", ").append(searchOptions.describeTimeLimit())
                     .append(", ").append(formatSeconds(searchMs)).append(" s\n");

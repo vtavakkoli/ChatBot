@@ -59,7 +59,7 @@
             android:paddingEnd="14dp"
             android:text="Settings"
             android:textAllCaps="false"
-            android:textColor="@color/primary_dark" />
+            android:textColor="@color/white" />
     </LinearLayout>
 
     <ScrollView

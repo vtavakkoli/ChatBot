@@ -12,10 +12,12 @@ public final class ChatSettings {
     private static final String KEY_USE_GPU = "use_gpu";
     private static final String KEY_SHOW_REASONING = "show_reasoning";
     private static final String KEY_FORMAT_CODE = "format_code";
+    private static final String KEY_WEATHER_LOCATION = "weather_location";
 
     public static final int DEFAULT_MAX_RESULTS = 10;
     public static final int MIN_MAX_RESULTS = 1;
     public static final int MAX_MAX_RESULTS = 30;
+    public static final String DEFAULT_WEATHER_LOCATION = "Vienna";
 
     private ChatSettings() {
     }
@@ -79,6 +81,18 @@ public final class ChatSettings {
         if ("m".equals(code)) return "past month";
         if ("y".equals(code)) return "past year";
         return "any time";
+    }
+
+
+    public static String getDefaultWeatherLocation(Context context) {
+        String value = prefs(context).getString(KEY_WEATHER_LOCATION, DEFAULT_WEATHER_LOCATION);
+        value = value == null ? "" : value.trim();
+        return value.isEmpty() ? DEFAULT_WEATHER_LOCATION : value;
+    }
+
+    public static void setDefaultWeatherLocation(Context context, String location) {
+        String value = location == null ? "" : location.trim();
+        prefs(context).edit().putString(KEY_WEATHER_LOCATION, value.isEmpty() ? DEFAULT_WEATHER_LOCATION : value).apply();
     }
 
     public static boolean isGpuEnabled(Context context) {

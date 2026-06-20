@@ -107,14 +107,36 @@ public class InternetSearchClient {
          * Same meaning as DDGS timelimit: d=day, w=week, m=month, y=year, empty=no limit.
          */
         public final String timelimit;
+        /**
+         * Used only when a weather/advice question has no explicit city, for example
+         * "Should I take an umbrella tomorrow?".
+         */
+        public final String defaultWeatherLocation;
+
+        /**
+         * Optional JSON/text plan produced by the local model before tool execution.
+         * The deterministic planner validates this hint and never trusts it blindly.
+         */
+        public final String agentPlanHint;
 
         public SearchOptions() {
-            this(10, "");
+            this(10, "", "Vienna", "");
         }
 
         public SearchOptions(int maxResults, String timelimit) {
+            this(maxResults, timelimit, "Vienna", "");
+        }
+
+        public SearchOptions(int maxResults, String timelimit, String defaultWeatherLocation) {
+            this(maxResults, timelimit, defaultWeatherLocation, "");
+        }
+
+        public SearchOptions(int maxResults, String timelimit, String defaultWeatherLocation, String agentPlanHint) {
             this.maxResults = clamp(maxResults, 1, 30);
             this.timelimit = normalizeTimelimit(timelimit);
+            String weatherLocation = clean(defaultWeatherLocation);
+            this.defaultWeatherLocation = weatherLocation.isEmpty() ? "Vienna" : weatherLocation;
+            this.agentPlanHint = clean(agentPlanHint);
         }
 
         public boolean hasTimeLimit() {
@@ -127,6 +149,24 @@ public class InternetSearchClient {
             if (timelimit.equals("m")) return "past month";
             if (timelimit.equals("y")) return "past year";
             return "no time limit";
+        }
+    }
+
+    private static class ToolPlan {
+        final boolean weather;
+        final boolean market;
+        final boolean currency;
+        final boolean calculator;
+        final String status;
+        final String debugLine;
+
+        ToolPlan(boolean weather, boolean market, boolean currency, boolean calculator, String status, String debugLine) {
+            this.weather = weather;
+            this.market = market;
+            this.currency = currency;
+            this.calculator = calculator;
+            this.status = clean(status);
+            this.debugLine = clean(debugLine);
         }
     }
 
@@ -168,8 +208,13 @@ public class InternetSearchClient {
         final String provider;
         final String url;
         final String extra;
+        final String answerOverride;
 
         MarketQuote(String label, String price, String currency, String timestamp, String provider, String url, String extra) {
+            this(label, price, currency, timestamp, provider, url, extra, "");
+        }
+
+        MarketQuote(String label, String price, String currency, String timestamp, String provider, String url, String extra, String answerOverride) {
             this.label = clean(label);
             this.price = clean(price);
             this.currency = clean(currency);
@@ -177,6 +222,7 @@ public class InternetSearchClient {
             this.provider = clean(provider);
             this.url = clean(url);
             this.extra = clean(extra);
+            this.answerOverride = clean(answerOverride);
         }
 
         String evidence() {
@@ -192,6 +238,7 @@ public class InternetSearchClient {
         }
 
         String answer() {
+            if (!answerOverride.isEmpty()) return answerOverride;
             StringBuilder a = new StringBuilder();
             a.append(label).append(": ").append(price);
             if (!currency.isEmpty()) a.append(" ").append(currency);
@@ -199,6 +246,203 @@ public class InternetSearchClient {
             if (!provider.isEmpty()) a.append(". Source: ").append(provider).append(".");
             a.append(" Market data may be delayed.");
             return clean(a.toString());
+        }
+    }
+
+    private static class WeatherDay {
+        final String date;
+        final int code;
+        final String condition;
+        final String high;
+        final String low;
+        final int precipitationProbability;
+        final String precipitationUnit;
+
+        WeatherDay(String date, int code, String condition, String high, String low, int precipitationProbability, String precipitationUnit) {
+            this.date = clean(date);
+            this.code = code;
+            this.condition = clean(condition);
+            this.high = clean(high);
+            this.low = clean(low);
+            this.precipitationProbability = precipitationProbability;
+            this.precipitationUnit = clean(precipitationUnit).isEmpty() ? "%" : clean(precipitationUnit);
+        }
+
+        String line() {
+            StringBuilder line = new StringBuilder();
+            if (!date.isEmpty()) line.append(date).append(": ");
+            if (!condition.isEmpty()) line.append(condition);
+            if (!high.isEmpty() || !low.isEmpty()) {
+                if (line.length() > 0 && line.charAt(line.length() - 1) != ' ') line.append(", ");
+                line.append("high ").append(high).append(", low ").append(low);
+            }
+            if (precipitationProbability >= 0) {
+                if (line.length() > 0 && line.charAt(line.length() - 1) != ' ') line.append(", ");
+                line.append(precipitationProbability).append(" ").append(precipitationUnit).append(" precipitation");
+            }
+            return clean(line.toString());
+        }
+    }
+
+    private static class WeatherReport {
+        final String location;
+        final String currentTime;
+        final String temperature;
+        final String humidity;
+        final String condition;
+        final String wind;
+        final List<String> forecastLines;
+        final List<WeatherDay> forecastDays;
+        final String provider;
+        final String url;
+        final String answerOverride;
+
+        WeatherReport(String location, String currentTime, String temperature, String humidity, String condition, String wind, List<String> forecastLines, List<WeatherDay> forecastDays, String provider, String url, String answerOverride) {
+            this.location = clean(location);
+            this.currentTime = clean(currentTime);
+            this.temperature = clean(temperature);
+            this.humidity = clean(humidity);
+            this.condition = clean(condition);
+            this.wind = clean(wind);
+            this.forecastLines = forecastLines == null ? new ArrayList<String>() : forecastLines;
+            this.forecastDays = forecastDays == null ? new ArrayList<WeatherDay>() : forecastDays;
+            this.provider = clean(provider);
+            this.url = clean(url);
+            this.answerOverride = clean(answerOverride);
+        }
+
+        WeatherReport withAnswerOverride(String answer) {
+            return new WeatherReport(location, currentTime, temperature, humidity, condition, wind, forecastLines, forecastDays, provider, url, answer);
+        }
+
+        String evidence() {
+            StringBuilder e = new StringBuilder();
+            e.append("Structured weather forecast for ").append(location);
+            if (!currentTime.isEmpty()) e.append(" at ").append(currentTime);
+            if (!temperature.isEmpty()) e.append(": temperature ").append(temperature);
+            if (!condition.isEmpty()) e.append(", condition ").append(condition);
+            if (!humidity.isEmpty()) e.append(", humidity ").append(humidity);
+            if (!wind.isEmpty()) e.append(", wind ").append(wind);
+            if (!forecastLines.isEmpty()) e.append(". Forecast: ").append(join(forecastLines, " | "));
+            if (!provider.isEmpty()) e.append(". Provider: ").append(provider);
+            return clean(e.toString());
+        }
+
+        String answer() {
+            if (!answerOverride.isEmpty()) return answerOverride;
+            StringBuilder a = new StringBuilder();
+            a.append("Weather in ").append(location);
+            if (!currentTime.isEmpty()) a.append(" (latest available: ").append(currentTime).append(")");
+            a.append(":");
+            if (!temperature.isEmpty()) a.append(" ").append(temperature);
+            if (!condition.isEmpty()) a.append(", ").append(condition);
+            if (!humidity.isEmpty()) a.append(", humidity ").append(humidity);
+            if (!wind.isEmpty()) a.append(", wind ").append(wind);
+            if (!forecastLines.isEmpty()) {
+                a.append(". Forecast: ").append(join(forecastLines, "; "));
+            }
+            if (!provider.isEmpty()) a.append(". Source: ").append(provider).append(".");
+            return clean(a.toString());
+        }
+    }
+
+    private static class CurrencyMention {
+        final String code;
+        final String name;
+        final int start;
+        final int end;
+
+        CurrencyMention(String code, String name, int start, int end) {
+            this.code = clean(code).toUpperCase(Locale.US);
+            this.name = clean(name);
+            this.start = start;
+            this.end = end;
+        }
+    }
+
+    private static class CurrencyRequest {
+        final double amount;
+        final String amountText;
+        final String fromCurrency;
+        final String toCurrency;
+        final String fromName;
+        final String toName;
+
+        CurrencyRequest(double amount, String amountText, String fromCurrency, String toCurrency, String fromName, String toName) {
+            this.amount = amount;
+            this.amountText = clean(amountText);
+            this.fromCurrency = clean(fromCurrency).toUpperCase(Locale.US);
+            this.toCurrency = clean(toCurrency).toUpperCase(Locale.US);
+            this.fromName = clean(fromName);
+            this.toName = clean(toName);
+        }
+    }
+
+    private static class CurrencyConversion {
+        final CurrencyRequest request;
+        final double rate;
+        final String date;
+        final String provider;
+        final String url;
+
+        CurrencyConversion(CurrencyRequest request, double rate, String date, String provider, String url) {
+            this.request = request;
+            this.rate = rate;
+            this.date = clean(date);
+            this.provider = clean(provider);
+            this.url = clean(url);
+        }
+
+        double convertedAmount() {
+            return request == null ? Double.NaN : request.amount * rate;
+        }
+
+        String evidence() {
+            if (request == null) return "Structured currency conversion unavailable.";
+            StringBuilder e = new StringBuilder();
+            e.append("Structured currency conversion: ")
+                    .append(formatAmount(request.amount)).append(" ").append(request.fromCurrency)
+                    .append(" × ").append(formatFxRate(rate))
+                    .append(" = ").append(formatAmount(convertedAmount())).append(" ").append(request.toCurrency);
+            if (!date.isEmpty()) e.append(", rate date ").append(date);
+            if (!provider.isEmpty()) e.append(", provider ").append(provider);
+            e.append(". Exchange rates may be delayed/reference rates.");
+            return clean(e.toString());
+        }
+
+        String answer() {
+            if (request == null) return "Currency conversion unavailable.";
+            StringBuilder a = new StringBuilder();
+            a.append(formatAmount(request.amount)).append(" ").append(request.fromCurrency)
+                    .append(" is about ")
+                    .append(formatAmount(convertedAmount())).append(" ").append(request.toCurrency);
+            if (!request.toName.isEmpty() && !request.toName.equalsIgnoreCase(request.toCurrency)) {
+                a.append(" (").append(request.toName).append(")");
+            }
+            a.append(".");
+            a.append(" Rate: 1 ").append(request.fromCurrency).append(" = ").append(formatFxRate(rate)).append(" ").append(request.toCurrency);
+            if (!date.isEmpty()) a.append(" on ").append(date);
+            if (!provider.isEmpty()) a.append(". Source: ").append(provider);
+            a.append(". Exchange rates may be delayed/reference rates.");
+            return clean(a.toString());
+        }
+    }
+
+    private static class CalculationResult {
+        final String expression;
+        final double value;
+
+        CalculationResult(String expression, double value) {
+            this.expression = clean(expression);
+            this.value = value;
+        }
+
+        String evidence() {
+            return "Structured calculator result: " + expression + " = " + formatAmount(value) + ".";
+        }
+
+        String answer() {
+            return expression + " = " + formatAmount(value);
         }
     }
 
@@ -236,8 +480,79 @@ public class InternetSearchClient {
         notifyStatus(callback, "Search: preparing query \"" + shorten(q, 70) + "\" (max results " + opts.maxResults + ", " + opts.describeTimeLimit() + ")");
         if (opts.hasTimeLimit()) debug.add("time filter requested: " + opts.describeTimeLimit());
 
+        ToolPlan plan = planTools(q, opts);
+        debug.add("tool plan: " + plan.debugLine);
+        notifyStatus(callback, "Search planner: " + plan.status);
+
         notifyStatus(callback, "Search: checking structured sources");
-        MarketQuote directQuote = tryAddMarketQuote(q, items, debug);
+        WeatherReport directWeather = plan.weather ? tryAddWeatherForecast(q, opts, items, debug, callback) : null;
+        CurrencyConversion directCurrency = directWeather == null && plan.currency ? tryAddCurrencyConversion(q, items, debug, callback) : null;
+        CalculationResult directCalculation = directWeather == null && directCurrency == null && plan.calculator ? tryAddCalculation(q, items, debug, callback) : null;
+        MarketQuote directQuote = directWeather == null && directCurrency == null && directCalculation == null && plan.market ? tryAddMarketQuote(q, items, debug, callback) : null;
+
+        if (directWeather != null) {
+            debug.add("structured weather data available; generic web search skipped to avoid stale weather snippets");
+            List<SearchItem> uniqueWeather = rankSearchItems(dedupe(items, candidateLimit), q);
+            List<TextChunk> weatherChunks = rankChunks(uniqueWeather, maxTopChunks);
+            if (weatherChunks.isEmpty()) addSnippetFallbackChunks(q, uniqueWeather, weatherChunks, maxTopChunks);
+            String directAnswer = directWeather.answer();
+            notifyStatus(callback, "Search: ready with structured Open-Meteo weather for " + directWeather.location);
+            return new SearchResult(
+                    buildPromptContext(q, weatherChunks, new ArrayList<ImageSource>(), debug, directAnswer),
+                    buildDisplayText(weatherChunks, new ArrayList<ImageSource>(), debug, directAnswer, opts),
+                    true,
+                    new ArrayList<ImageSource>(),
+                    directAnswer
+            );
+        }
+
+        if (directCurrency != null) {
+            debug.add("structured currency conversion available; generic web search skipped to avoid stale FX snippets");
+            List<SearchItem> uniqueCurrency = rankSearchItems(dedupe(items, candidateLimit), q);
+            List<TextChunk> currencyChunks = rankChunks(uniqueCurrency, maxTopChunks);
+            if (currencyChunks.isEmpty()) addSnippetFallbackChunks(q, uniqueCurrency, currencyChunks, maxTopChunks);
+            String directAnswer = directCurrency.answer();
+            notifyStatus(callback, "Search: ready with structured Frankfurter currency conversion");
+            return new SearchResult(
+                    buildPromptContext(q, currencyChunks, new ArrayList<ImageSource>(), debug, directAnswer),
+                    buildDisplayText(currencyChunks, new ArrayList<ImageSource>(), debug, directAnswer, opts),
+                    true,
+                    new ArrayList<ImageSource>(),
+                    directAnswer
+            );
+        }
+
+        if (directCalculation != null) {
+            debug.add("structured calculation available; web search skipped");
+            List<SearchItem> uniqueCalculation = rankSearchItems(dedupe(items, candidateLimit), q);
+            List<TextChunk> calculationChunks = rankChunks(uniqueCalculation, maxTopChunks);
+            if (calculationChunks.isEmpty()) addSnippetFallbackChunks(q, uniqueCalculation, calculationChunks, maxTopChunks);
+            String directAnswer = directCalculation.answer();
+            notifyStatus(callback, "Search: ready with local calculator result");
+            return new SearchResult(
+                    buildPromptContext(q, calculationChunks, new ArrayList<ImageSource>(), debug, directAnswer),
+                    buildDisplayText(calculationChunks, new ArrayList<ImageSource>(), debug, directAnswer, opts),
+                    true,
+                    new ArrayList<ImageSource>(),
+                    directAnswer
+            );
+        }
+
+        if (directQuote != null && shouldReturnStructuredMarketOnly(q)) {
+            debug.add("structured market data available; generic web search skipped to avoid stale market snippets");
+            List<SearchItem> uniqueMarket = rankSearchItems(dedupe(items, candidateLimit), q);
+            List<TextChunk> marketChunks = rankChunks(uniqueMarket, maxTopChunks);
+            if (marketChunks.isEmpty()) addSnippetFallbackChunks(q, uniqueMarket, marketChunks, maxTopChunks);
+            String directAnswer = directQuote.answer();
+            notifyStatus(callback, "Search: ready with structured market/FX data");
+            return new SearchResult(
+                    buildPromptContext(q, marketChunks, new ArrayList<ImageSource>(), debug, directAnswer),
+                    buildDisplayText(marketChunks, new ArrayList<ImageSource>(), debug, directAnswer, opts),
+                    true,
+                    new ArrayList<ImageSource>(),
+                    directAnswer
+            );
+        }
 
         notifyStatus(callback, "Search: querying DuckDuckGo HTML text search");
         tryAddDuckDuckGoHtml(q, items, debug, opts, candidateLimit);
@@ -450,7 +765,653 @@ public class InternetSearchClient {
         }
     }
 
-    private MarketQuote tryAddMarketQuote(String query, List<SearchItem> items, List<String> debug) {
+    private ToolPlan planTools(String query, SearchOptions options) {
+        String lower = clean(query).toLowerCase(Locale.US);
+        String llmPlan = clean(options == null ? "" : options.agentPlanHint);
+        String llmTool = toolNameFromAgentPlan(llmPlan);
+        String llmNote = llmTool.isEmpty() ? "" : "local LLM planner suggested " + llmTool + "; ";
+
+        // Deterministic guards have priority. The local planner is useful, but tiny local
+        // models sometimes miss typos or ambiguous phrasing, so each tool validates inputs.
+        if (looksWeatherQuestion(query) || llmTool.equals("weather")) {
+            String city = extractWeatherCity(query, options);
+            String locationNote = city.isEmpty() ? "configured default weather location" : city;
+            String reason = wantsUmbrellaAdvice(query)
+                    ? "umbrella/rain advice requires forecast data"
+                    : "weather question requires current weather/forecast data";
+            return new ToolPlan(
+                    true,
+                    false,
+                    false,
+                    false,
+                    "weather forecast tool selected",
+                    llmNote + "weather → Open-Meteo geocoding → Open-Meteo forecast → deterministic answer; location: " + locationNote + "; reason: " + reason
+            );
+        }
+
+        // Market/quote questions must be checked before generic currency conversion.
+        // Example: "gold price in euro per gram" contains a currency word (euro),
+        // but the correct tool is metals/market quote + FX/unit conversion, not
+        // a plain EUR→? currency converter.
+        if (looksMarketDataQuestion(lower) || looksPreciousMetalPriceQuestion(query) || llmTool.equals("market")
+                || (llmTool.equals("currency") && looksPreciousMetalPriceQuestion(query))) {
+            String marketReason = looksPreciousMetalPriceQuestion(query)
+                    ? "precious metal price requires market quote + FX/unit conversion"
+                    : "market quote requires structured quote data";
+            return new ToolPlan(
+                    false,
+                    true,
+                    false,
+                    false,
+                    "market/quote tool selected",
+                    llmNote + "market/FX/metals → structured quote APIs → Frankfurter FX if needed → unit conversion if needed → deterministic answer; reason: " + marketReason
+            );
+        }
+
+        if (looksCurrencyConversionQuestion(query) || llmTool.equals("currency")) {
+            CurrencyRequest req = extractCurrencyRequest(query);
+            String requestLine = req == null
+                    ? "currency conversion requested; amount/source/target will be validated"
+                    : formatAmount(req.amount) + " " + req.fromCurrency + " → " + req.toCurrency;
+            return new ToolPlan(
+                    false,
+                    false,
+                    true,
+                    false,
+                    "currency conversion tool selected",
+                    llmNote + "currency → parse amount/currencies → Frankfurter FX API → deterministic calculation; request: " + requestLine
+            );
+        }
+
+        if (looksCalculatorQuestion(query) || llmTool.equals("calculator")) {
+            return new ToolPlan(
+                    false,
+                    false,
+                    false,
+                    true,
+                    "calculator tool selected",
+                    llmNote + "calculator → parse safe arithmetic expression → deterministic result"
+            );
+        }
+
+        return new ToolPlan(
+                false,
+                false,
+                false,
+                false,
+                "web search selected",
+                llmNote + "general web → DuckDuckGo HTML → Lite fallback → instant answers/news if useful → open pages → chunk/rank → local model answer"
+        );
+    }
+
+    private static String toolNameFromAgentPlan(String rawPlan) {
+        String p = clean(rawPlan).toLowerCase(Locale.US);
+        if (p.isEmpty()) return "";
+        if (containsAny(p, "currency", "currency_converter", "fx", "exchange_rate", "convert_currency")) return "currency";
+        if (containsAny(p, "weather", "forecast", "umbrella", "rain")) return "weather";
+        if (containsAny(p, "calculator", "math", "arithmetic")) return "calculator";
+        if (containsAny(p, "market", "quote", "stock", "metal", "gold", "silver", "crypto")) return "market";
+        if (containsAny(p, "web", "search")) return "web";
+        return "";
+    }
+
+    private WeatherReport tryAddWeatherForecast(String query, SearchOptions options, List<SearchItem> items, List<String> debug, StatusCallback callback) {
+        if (!looksWeatherQuestion(query)) return null;
+        String extractedCity = extractWeatherCity(query, options);
+        String city = extractedCity;
+        boolean usedDefaultLocation = false;
+        if (city.isEmpty()) {
+            city = clean(options == null ? "" : options.defaultWeatherLocation);
+            usedDefaultLocation = true;
+        }
+        if (city.isEmpty()) {
+            debug.add("weather question detected, but no city/location/default weather location is available");
+            return null;
+        }
+        try {
+            notifyStatus(callback, "Search: resolving weather location " + city);
+            notifyWeatherDebug(debug, "resolving location " + city + (usedDefaultLocation ? " (default weather location)" : ""));
+            JSONObject geo = fetchOpenMeteoGeo(city);
+            if (geo == null) {
+                debug.add("Open-Meteo geocoding returned no location for " + city);
+                return null;
+            }
+            notifyStatus(callback, "Search: fetching Open-Meteo current weather and forecast");
+            WeatherReport report = fetchOpenMeteoWeather(geo);
+            if (report != null) {
+                String advice = buildWeatherAdviceAnswer(query, report, usedDefaultLocation);
+                if (!advice.isEmpty()) report = report.withAnswerOverride(advice);
+                addWeatherReportItem(report, items);
+                return report;
+            }
+        } catch (Exception e) {
+            debug.add("Open-Meteo weather failed for " + city + ": " + e.getClass().getSimpleName() + " " + shorten(e.getMessage(), 90));
+        }
+        return null;
+    }
+
+    private void notifyWeatherDebug(List<String> debug, String message) {
+        if (debug != null && message != null && !message.trim().isEmpty()) {
+            debug.add("weather: " + clean(message));
+        }
+    }
+
+    private JSONObject fetchOpenMeteoGeo(String city) throws Exception {
+        String url = "https://geocoding-api.open-meteo.com/v1/search?name=" +
+                URLEncoder.encode(city, StandardCharsets.UTF_8.name()) +
+                "&count=1&language=en&format=json";
+        JSONObject root = new JSONObject(downloadText(url, "application/json,text/plain,*/*", 180000).text);
+        JSONArray results = root.optJSONArray("results");
+        if (results == null || results.length() == 0 || results.isNull(0)) return null;
+        return results.getJSONObject(0);
+    }
+
+    private WeatherReport fetchOpenMeteoWeather(JSONObject geo) throws Exception {
+        double lat = geo.optDouble("latitude", Double.NaN);
+        double lon = geo.optDouble("longitude", Double.NaN);
+        if (Double.isNaN(lat) || Double.isNaN(lon)) throw new IllegalStateException("missing coordinates");
+        String location = clean(geo.optString("name", "") + ", " + geo.optString("country", ""));
+        if (location.equals(",")) location = "selected location";
+
+        String url = "https://api.open-meteo.com/v1/forecast" +
+                "?latitude=" + URLEncoder.encode(String.valueOf(lat), StandardCharsets.UTF_8.name()) +
+                "&longitude=" + URLEncoder.encode(String.valueOf(lon), StandardCharsets.UTF_8.name()) +
+                "&current=" + URLEncoder.encode("temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m", StandardCharsets.UTF_8.name()) +
+                "&daily=" + URLEncoder.encode("weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max", StandardCharsets.UTF_8.name()) +
+                "&timezone=auto&forecast_days=4";
+
+        JSONObject root = new JSONObject(downloadText(url, "application/json,text/plain,*/*", 260000).text);
+        JSONObject current = root.optJSONObject("current");
+        JSONObject currentUnits = root.optJSONObject("current_units");
+        JSONObject daily = root.optJSONObject("daily");
+        JSONObject dailyUnits = root.optJSONObject("daily_units");
+
+        String time = current == null ? "" : current.optString("time", "");
+        String temp = valueWithUnit(current, currentUnits, "temperature_2m");
+        String humidity = valueWithUnit(current, currentUnits, "relative_humidity_2m");
+        String wind = valueWithUnit(current, currentUnits, "wind_speed_10m");
+        int code = current == null ? Integer.MIN_VALUE : current.optInt("weather_code", Integer.MIN_VALUE);
+        String condition = code == Integer.MIN_VALUE ? "" : weatherCodeToText(code);
+
+        List<WeatherDay> days = buildDailyForecastDays(daily, dailyUnits);
+        List<String> lines = new ArrayList<>();
+        for (WeatherDay day : days) {
+            String line = day.line();
+            if (!line.isEmpty()) lines.add(line);
+        }
+        return new WeatherReport(location, time, temp, humidity, condition, wind, lines, days, "Open-Meteo", url, "");
+    }
+
+    private List<WeatherDay> buildDailyForecastDays(JSONObject daily, JSONObject units) {
+        List<WeatherDay> out = new ArrayList<>();
+        if (daily == null) return out;
+        JSONArray times = daily.optJSONArray("time");
+        JSONArray codes = daily.optJSONArray("weather_code");
+        JSONArray highs = daily.optJSONArray("temperature_2m_max");
+        JSONArray lows = daily.optJSONArray("temperature_2m_min");
+        JSONArray rain = daily.optJSONArray("precipitation_probability_max");
+        String highUnit = units == null ? "°C" : firstNonEmpty(units.optString("temperature_2m_max", ""), "°C");
+        String lowUnit = units == null ? highUnit : firstNonEmpty(units.optString("temperature_2m_min", ""), highUnit);
+        String rainUnit = units == null ? "%" : firstNonEmpty(units.optString("precipitation_probability_max", ""), "%");
+        int n = times == null ? 0 : Math.min(4, times.length());
+        for (int i = 0; i < n; i++) {
+            String date = times.optString(i, "");
+            int code = codes == null || codes.isNull(i) ? Integer.MIN_VALUE : codes.optInt(i, Integer.MIN_VALUE);
+            String condition = code == Integer.MIN_VALUE ? "" : weatherCodeToText(code);
+            String hi = highs == null || highs.isNull(i) ? "" : formatWeatherNumber(highs.optDouble(i, Double.NaN)) + " " + highUnit;
+            String lo = lows == null || lows.isNull(i) ? "" : formatWeatherNumber(lows.optDouble(i, Double.NaN)) + " " + lowUnit;
+            int probability = rain == null || rain.isNull(i) ? -1 : (int) Math.round(rain.optDouble(i, -1));
+            out.add(new WeatherDay(date, code, condition, hi, lo, probability, rainUnit));
+        }
+        return out;
+    }
+
+    private String valueWithUnit(JSONObject object, JSONObject units, String key) {
+        if (object == null || object.isNull(key)) return "";
+        double v = object.optDouble(key, Double.NaN);
+        String value = Double.isNaN(v) ? clean(object.optString(key, "")) : formatWeatherNumber(v);
+        String unit = units == null ? "" : clean(units.optString(key, ""));
+        return clean(value + (unit.isEmpty() ? "" : " " + unit));
+    }
+
+    private void addWeatherReportItem(WeatherReport report, List<SearchItem> items) {
+        SearchItem item = new SearchItem("Weather forecast for " + report.location, report.evidence(), report.url, "Structured weather forecast");
+        item.fetchStatus = "direct structured weather - use this before generic web snippets";
+        item.finalUrl = report.url;
+        item.chunks.add(new TextChunk(item, report.evidence(), 9999));
+        items.add(item);
+    }
+
+    private static boolean looksMarketDataQuestion(String lower) {
+        String l = clean(lower).toLowerCase(Locale.US);
+        return looksEquityQuoteQuestion(l) || containsAny(l,
+                "gold", "silver", "xau", "xag", "bitcoin", "btc", "ethereum", "eth",
+                "eur usd", "eurusd", "euro dollar", "exchange rate", "fx rate", "currency rate");
+    }
+
+    private static boolean looksPreciousMetalPriceQuestion(String query) {
+        String l = clean(query).toLowerCase(Locale.US);
+        if (!containsAny(l, "gold", "silver", "xau", "xag")) return false;
+        // Treat any gold/silver question mentioning price/rate/unit/currency as a metals quote task.
+        // This prevents the planner from misrouting "gold price in euro per gram" into the
+        // plain currency converter only because the query contains "euro".
+        return containsAny(l,
+                "price", "preis", "kurs", "rate", "quote", "actual", "current", "latest", "live", "today", "now",
+                "euro", "eur", "€", "usd", "dollar", "per gram", "gram", "grams", "g", "/g", "ounce", "oz", "kg", "kilogram");
+    }
+
+    private static boolean looksWeatherQuestion(String query) {
+        String l = clean(query).toLowerCase(Locale.US);
+        return containsAny(l,
+                "weather", "forecast", "temperature", "rain", "raining", "rainy", "showers", "snow", "wind", "humidity",
+                "umbrella", "umbrell", "umberella", "umberalla", "umbrel", "storm",
+                "wetter", "wettervorhersage", "temperatur", "regen", "regnet", "regnerisch", "regenschirm", "schnee", "luftfeuchtigkeit", "gewitter");
+    }
+
+    private static boolean wantsUmbrellaAdvice(String query) {
+        String l = clean(query).toLowerCase(Locale.US);
+        return containsAny(l, "umbrella", "umbrell", "umberella", "umberalla", "umbrel", "regenschirm") ||
+                (containsAny(l, "rain", "raining", "rainy", "regen", "regnet") &&
+                        containsAny(l, "should", "take", "bring", "need", "carry", "mitnehmen", "nehmen", "brauche", "brauch"));
+    }
+
+    private static String extractWeatherCity(String query, SearchOptions options) {
+        String q = clean(query);
+        if (q.isEmpty()) return clean(options == null ? "" : options.defaultWeatherLocation);
+        String best = "";
+        Matcher m = Pattern.compile("(?iu)\\b(?:in|at|near|around|für|fur|von|bei|im)\\s+([\\p{L}][\\p{L} .'-]{1,70})").matcher(q);
+        while (m.find()) best = m.group(1);
+        if (best.isEmpty()) {
+            Matcher forCity = Pattern.compile("(?iu)\\b(?:weather|forecast|temperature|rain|snow|wind|humidity|wetter|wettervorhersage|temperatur|regen|schnee)\\s+(?:for\\s+)?([\\p{L}][\\p{L} .'-]{1,70})").matcher(q);
+            while (forCity.find()) best = forCity.group(1);
+        }
+        if (best.isEmpty()) {
+            best = q.replaceAll("(?iu)\\b(weather|forecast|temperature|rain|raining|rainy|showers|snow|wind|humidity|umbrella|umbrell|umberella|umberalla|umbrel|storm|what|is|the|today|tomorrow|now|current|latest|please|show|tell|me|should|i|we|you|take|bring|need|carry|an|a|for|wetter|wettervorhersage|temperatur|regen|regnet|regnerisch|regenschirm|schnee|luftfeuchtigkeit|gewitter|heute|morgen|aktuell|bitte|soll|sollen|ich|wir|mitnehmen|nehmen|brauche|einen|eine)\\b", " ");
+        }
+        best = best.replaceAll("(?iu)\\b(today|tomorrow|now|current|latest|this|week|weekend|morning|afternoon|evening|tonight|heute|morgen|aktuell|woche|wochenende|abend|nacht)\\b", " ");
+        best = best.replaceAll("[?!.:,;]+", " ");
+        best = clean(best);
+        if (isGenericWeatherResidue(best)) {
+            return clean(options == null ? "" : options.defaultWeatherLocation);
+        }
+        if (best.equalsIgnoreCase("wien")) return "Vienna";
+        if (best.length() > 70) best = best.substring(0, 70).trim();
+        return best;
+    }
+
+    private static boolean isGenericWeatherResidue(String text) {
+        String l = clean(text).toLowerCase(Locale.US);
+        if (l.isEmpty()) return true;
+        return containsAny(l, "should take", "take", "bring", "need", "umbrella", "umberalla", "umberella", "umbrell") && l.length() < 30;
+    }
+
+    private String buildWeatherAdviceAnswer(String query, WeatherReport report, boolean usedDefaultLocation) {
+        if (report == null || !wantsUmbrellaAdvice(query)) return "";
+        boolean tomorrow = containsAny(clean(query).toLowerCase(Locale.US), "tomorrow", "morgen");
+        int index = tomorrow ? 1 : 0;
+        if (report.forecastDays == null || report.forecastDays.size() <= index) return "";
+        WeatherDay day = report.forecastDays.get(index);
+        boolean wetCode = isWetWeatherCode(day.code);
+        int probability = day.precipitationProbability;
+
+        String verdict;
+        if (wetCode || probability >= 40) {
+            verdict = "Yes, take an umbrella";
+        } else if (probability >= 20) {
+            verdict = "A small umbrella is a good idea";
+        } else if (probability >= 0) {
+            verdict = "Probably no umbrella needed";
+        } else {
+            verdict = wetCode ? "Yes, take an umbrella" : "Probably no umbrella needed";
+        }
+
+        StringBuilder a = new StringBuilder();
+        a.append(verdict).append(" ").append(tomorrow ? "tomorrow" : "today").append(" in ").append(report.location).append(".");
+        if (!day.date.isEmpty()) a.append(" Date: ").append(day.date).append(".");
+        if (!day.condition.isEmpty()) a.append(" Forecast: ").append(day.condition).append(".");
+        if (probability >= 0) a.append(" Precipitation probability: ").append(probability).append(" ").append(day.precipitationUnit).append(".");
+        if (!day.high.isEmpty() || !day.low.isEmpty()) a.append(" Temperature: high ").append(day.high).append(", low ").append(day.low).append(".");
+        if (usedDefaultLocation) a.append(" I used the default weather location from Settings; change it there if needed.");
+        if (!report.provider.isEmpty()) a.append(" Source: ").append(report.provider).append(".");
+        return clean(a.toString());
+    }
+
+    private static boolean isWetWeatherCode(int code) {
+        return (code >= 51 && code <= 67) || (code >= 80 && code <= 82) || code == 95 || code == 96 || code == 99;
+    }
+
+    private static String weatherCodeToText(int code) {
+        switch (code) {
+            case 0: return "clear sky";
+            case 1: return "mainly clear";
+            case 2: return "partly cloudy";
+            case 3: return "overcast";
+            case 45: return "fog";
+            case 48: return "depositing rime fog";
+            case 51: return "light drizzle";
+            case 53: return "moderate drizzle";
+            case 55: return "dense drizzle";
+            case 56: return "light freezing drizzle";
+            case 57: return "dense freezing drizzle";
+            case 61: return "slight rain";
+            case 63: return "moderate rain";
+            case 65: return "heavy rain";
+            case 66: return "light freezing rain";
+            case 67: return "heavy freezing rain";
+            case 71: return "slight snow";
+            case 73: return "moderate snow";
+            case 75: return "heavy snow";
+            case 77: return "snow grains";
+            case 80: return "slight rain showers";
+            case 81: return "moderate rain showers";
+            case 82: return "violent rain showers";
+            case 85: return "slight snow showers";
+            case 86: return "heavy snow showers";
+            case 95: return "thunderstorm";
+            case 96: return "thunderstorm with slight hail";
+            case 99: return "thunderstorm with heavy hail";
+            default: return "weather code " + code;
+        }
+    }
+
+    private static String formatWeatherNumber(double v) {
+        if (Double.isNaN(v)) return "";
+        if (Math.abs(v - Math.rint(v)) < 0.05) return String.format(Locale.US, "%.0f", v);
+        return String.format(Locale.US, "%.1f", v);
+    }
+
+    private static boolean looksCurrencyConversionQuestion(String query) {
+        String l = clean(query).toLowerCase(Locale.US);
+        if (looksPreciousMetalPriceQuestion(query)) return false;
+        CurrencyRequest req = extractCurrencyRequest(query);
+        if (req != null) return true;
+        return containsAny(l, "convert", "conversion", "exchange", "how much", "worth", "in ", " to ", " into ", "umrechnen", "wechselkurs")
+                && findCurrencyMentions(query).size() >= 2;
+    }
+
+    private CurrencyConversion tryAddCurrencyConversion(String query, List<SearchItem> items, List<String> debug, StatusCallback callback) {
+        CurrencyRequest request = extractCurrencyRequest(query);
+        if (request == null) {
+            debug.add("currency tool selected but could not parse amount/source/target currency");
+            return null;
+        }
+        if (request.fromCurrency.equals(request.toCurrency)) {
+            CurrencyConversion same = new CurrencyConversion(request, 1.0, "", "local currency calculator", "https://frankfurter.dev/");
+            addCurrencyConversionItem(same, items);
+            return same;
+        }
+        try {
+            notifyStatus(callback, "Search: fetching Frankfurter FX rate " + request.fromCurrency + " → " + request.toCurrency);
+            FxRate fx = fetchFrankfurterRate(request.fromCurrency, request.toCurrency);
+            CurrencyConversion conversion = new CurrencyConversion(request, fx.rate, fx.date, fx.provider, "https://frankfurter.dev/");
+            addCurrencyConversionItem(conversion, items);
+            return conversion;
+        } catch (Exception e) {
+            debug.add("Frankfurter currency conversion failed " + request.fromCurrency + "→" + request.toCurrency + ": " + e.getClass().getSimpleName() + " " + shorten(e.getMessage(), 90));
+            return null;
+        }
+    }
+
+    private void addCurrencyConversionItem(CurrencyConversion conversion, List<SearchItem> items) {
+        SearchItem item = new SearchItem(
+                "Currency conversion " + conversion.request.fromCurrency + " to " + conversion.request.toCurrency,
+                conversion.evidence(),
+                conversion.url,
+                "Structured currency conversion"
+        );
+        item.fetchStatus = "direct structured FX conversion - use this before news snippets";
+        item.finalUrl = conversion.url;
+        item.chunks.add(new TextChunk(item, conversion.evidence(), 9999));
+        items.add(item);
+    }
+
+    private static CurrencyRequest extractCurrencyRequest(String query) {
+        String q = clean(query);
+        if (q.isEmpty()) return null;
+        List<CurrencyMention> mentions = findCurrencyMentions(q);
+        if (mentions.size() < 2) return null;
+        AmountMatch amount = parseFirstAmount(q);
+        int sourceIndex = -1;
+        if (amount != null) {
+            int pivot = amount.end;
+            int bestDistance = Integer.MAX_VALUE;
+            for (int i = 0; i < mentions.size(); i++) {
+                CurrencyMention m = mentions.get(i);
+                int distance;
+                if (m.start >= amount.start) {
+                    distance = Math.abs(m.start - pivot);
+                } else {
+                    distance = Math.abs(amount.start - m.end) + 6;
+                }
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    sourceIndex = i;
+                }
+            }
+        }
+        if (sourceIndex < 0) sourceIndex = 0;
+        CurrencyMention source = mentions.get(sourceIndex);
+        CurrencyMention target = null;
+        for (int i = sourceIndex + 1; i < mentions.size(); i++) {
+            if (!mentions.get(i).code.equals(source.code)) {
+                target = mentions.get(i);
+                break;
+            }
+        }
+        if (target == null) {
+            for (int i = 0; i < mentions.size(); i++) {
+                if (i != sourceIndex && !mentions.get(i).code.equals(source.code)) {
+                    target = mentions.get(i);
+                    break;
+                }
+            }
+        }
+        if (target == null) return null;
+        double value = amount == null ? 1.0 : amount.value;
+        String valueText = amount == null ? "1" : amount.text;
+        return new CurrencyRequest(value, valueText, source.code, target.code, source.name, target.name);
+    }
+
+    private static class AmountMatch {
+        final double value;
+        final String text;
+        final int start;
+        final int end;
+
+        AmountMatch(double value, String text, int start, int end) {
+            this.value = value;
+            this.text = clean(text);
+            this.start = start;
+            this.end = end;
+        }
+    }
+
+    private static AmountMatch parseFirstAmount(String query) {
+        String q = query == null ? "" : query;
+        Matcher m = Pattern.compile("(?<![0-9])([0-9]{1,12}(?:[.,][0-9]{1,6})?)(?![0-9])").matcher(q);
+        while (m.find()) {
+            String raw = m.group(1);
+            double value = parseFlexibleDouble(raw);
+            if (!Double.isNaN(value)) return new AmountMatch(value, raw, m.start(1), m.end(1));
+        }
+        return null;
+    }
+
+    private static List<CurrencyMention> findCurrencyMentions(String query) {
+        String q = clean(query).toLowerCase(Locale.US);
+        List<CurrencyMention> out = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+        for (String[] def : currencyAliasDefinitions()) {
+            String code = def[0];
+            String name = def[1];
+            for (int i = 2; i < def.length; i++) {
+                String alias = def[i].toLowerCase(Locale.US);
+                if (alias.isEmpty()) continue;
+                Pattern pattern;
+                if (alias.matches(".*[\\p{L}\\p{N}].*")) {
+                    pattern = Pattern.compile("(?iu)(?<![\\p{L}\\p{N}])" + Pattern.quote(alias) + "(?![\\p{L}\\p{N}])");
+                } else {
+                    pattern = Pattern.compile(Pattern.quote(alias));
+                }
+                Matcher m = pattern.matcher(q);
+                while (m.find()) {
+                    String key = code + ":" + m.start() + ":" + m.end();
+                    if (seen.add(key)) out.add(new CurrencyMention(code, name, m.start(), m.end()));
+                }
+            }
+        }
+        Collections.sort(out, new Comparator<CurrencyMention>() {
+            @Override
+            public int compare(CurrencyMention a, CurrencyMention b) {
+                if (a.start != b.start) return a.start - b.start;
+                return (b.end - b.start) - (a.end - a.start);
+            }
+        });
+        // Remove shorter aliases at the same position for the same currency, e.g. "euro" inside "euros".
+        List<CurrencyMention> compact = new ArrayList<>();
+        for (CurrencyMention m : out) {
+            boolean covered = false;
+            for (CurrencyMention existing : compact) {
+                if (existing.code.equals(m.code) && existing.start <= m.start && existing.end >= m.end) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) compact.add(m);
+        }
+        return compact;
+    }
+
+    private static String[][] currencyAliasDefinitions() {
+        return new String[][]{
+                {"EUR", "euro", "€", "eur", "euro", "euros"},
+                {"CZK", "Czech koruna", "czk", "kč", "kc", "koruna", "koruny", "czech koruna", "czech korunas", "czech crown", "czech crowns", "czech money", "czeck money", "czeck crown", "czeck crowns", "czech currency", "tschechische krone", "tschechische kronen", "tschechien krone"},
+                {"USD", "US dollar", "$", "usd", "dollar", "dollars", "us dollar", "us dollars", "american dollar"},
+                {"GBP", "British pound", "£", "gbp", "pound", "pounds", "british pound", "british pounds", "pound sterling"},
+                {"CHF", "Swiss franc", "chf", "swiss franc", "swiss francs", "franken"},
+                {"PLN", "Polish zloty", "pln", "zloty", "zł", "polish zloty", "polish money"},
+                {"HUF", "Hungarian forint", "huf", "forint", "hungarian forint", "hungarian money"},
+                {"DKK", "Danish krone", "dkk", "danish krone", "danish kroner"},
+                {"NOK", "Norwegian krone", "nok", "norwegian krone", "norwegian kroner"},
+                {"SEK", "Swedish krona", "sek", "swedish krona", "swedish kronor"},
+                {"RON", "Romanian leu", "ron", "lei", "romanian leu"},
+                {"BGN", "Bulgarian lev", "bgn", "lev", "bulgarian lev"},
+                {"TRY", "Turkish lira", "turkish lira", "turkish liras"},
+                {"JPY", "Japanese yen", "jpy", "yen", "japanese yen", "¥"},
+                {"CAD", "Canadian dollar", "cad", "canadian dollar", "canadian dollars"},
+                {"AUD", "Australian dollar", "aud", "australian dollar", "australian dollars"},
+                {"NZD", "New Zealand dollar", "nzd", "new zealand dollar"},
+                {"MXN", "Mexican peso", "mxn", "mexican peso", "mexican pesos"},
+                {"BRL", "Brazilian real", "brl", "brazilian real"},
+                {"INR", "Indian rupee", "inr", "rupee", "rupees", "indian rupee"},
+                {"CNY", "Chinese yuan", "cny", "yuan", "renminbi", "rmb", "chinese yuan"},
+                {"ZAR", "South African rand", "zar", "rand", "south african rand"}
+        };
+    }
+
+    private static boolean looksCalculatorQuestion(String query) {
+        String l = clean(query).toLowerCase(Locale.US);
+        if (looksCurrencyConversionQuestion(l) || looksWeatherQuestion(l) || looksMarketDataQuestion(l)) return false;
+        if (!l.matches(".*[0-9].*[+\\-*/x×÷].*[0-9].*")) return false;
+        return containsAny(l, "calculate", "calculator", "how much", "what is", "compute", "+", "-", "*", "/", "x", "×", "÷");
+    }
+
+    private CalculationResult tryAddCalculation(String query, List<SearchItem> items, List<String> debug, StatusCallback callback) {
+        String expression = extractSafeArithmeticExpression(query);
+        if (expression.isEmpty()) {
+            debug.add("calculator selected but no safe arithmetic expression was found");
+            return null;
+        }
+        try {
+            notifyStatus(callback, "Agent: calculating " + shorten(expression, 50));
+            double value = new SafeExpressionParser(expression).parse();
+            CalculationResult result = new CalculationResult(expression, value);
+            addCalculationItem(result, items);
+            return result;
+        } catch (Exception e) {
+            debug.add("calculator failed for expression " + expression + ": " + e.getClass().getSimpleName() + " " + shorten(e.getMessage(), 70));
+            return null;
+        }
+    }
+
+    private void addCalculationItem(CalculationResult result, List<SearchItem> items) {
+        SearchItem item = new SearchItem("Calculator result", result.evidence(), "", "Structured calculator");
+        item.fetchStatus = "direct local calculator - no web needed";
+        item.chunks.add(new TextChunk(item, result.evidence(), 9999));
+        items.add(item);
+    }
+
+    private static String extractSafeArithmeticExpression(String query) {
+        String q = clean(query).toLowerCase(Locale.US)
+                .replace('×', '*')
+                .replace('÷', '/')
+                .replaceAll("(?i)\\bx\\b", "*")
+                .replace(',', '.');
+        q = q.replaceAll("[^0-9+\\-*/(). ]", " ");
+        q = q.replaceAll("\\s+", "").trim();
+        if (q.length() > 80) q = q.substring(0, 80);
+        if (!q.matches("[0-9+\\-*/().]+")) return "";
+        if (!q.matches(".*[+\\-*/].*")) return "";
+        return q;
+    }
+
+    private static class SafeExpressionParser {
+        private final String s;
+        private int pos = 0;
+
+        SafeExpressionParser(String s) { this.s = s == null ? "" : s; }
+
+        double parse() {
+            double value = parseExpression();
+            if (pos != s.length()) throw new IllegalArgumentException("unexpected character at " + pos);
+            return value;
+        }
+
+        private double parseExpression() {
+            double value = parseTerm();
+            while (pos < s.length()) {
+                char op = s.charAt(pos);
+                if (op != '+' && op != '-') break;
+                pos++;
+                double rhs = parseTerm();
+                value = op == '+' ? value + rhs : value - rhs;
+            }
+            return value;
+        }
+
+        private double parseTerm() {
+            double value = parseFactor();
+            while (pos < s.length()) {
+                char op = s.charAt(pos);
+                if (op != '*' && op != '/') break;
+                pos++;
+                double rhs = parseFactor();
+                if (op == '/' && Math.abs(rhs) < 1e-12) throw new ArithmeticException("division by zero");
+                value = op == '*' ? value * rhs : value / rhs;
+            }
+            return value;
+        }
+
+        private double parseFactor() {
+            if (pos >= s.length()) throw new IllegalArgumentException("missing number");
+            char ch = s.charAt(pos);
+            if (ch == '+') { pos++; return parseFactor(); }
+            if (ch == '-') { pos++; return -parseFactor(); }
+            if (ch == '(') {
+                pos++;
+                double value = parseExpression();
+                if (pos >= s.length() || s.charAt(pos) != ')') throw new IllegalArgumentException("missing )");
+                pos++;
+                return value;
+            }
+            int start = pos;
+            while (pos < s.length() && (Character.isDigit(s.charAt(pos)) || s.charAt(pos) == '.')) pos++;
+            if (start == pos) throw new IllegalArgumentException("expected number");
+            return Double.parseDouble(s.substring(start, pos));
+        }
+    }
+
+    private MarketQuote tryAddMarketQuote(String query, List<SearchItem> items, List<String> debug, StatusCallback callback) {
         String lower = query.toLowerCase(Locale.US);
         String[] yahooSymbols;
         String[] stooqSymbols;
@@ -478,6 +1439,8 @@ public class InternetSearchClient {
             stooqSymbols = new String[]{"eurusd", "d:eurusd"};
             label = "EUR/USD exchange rate";
         } else {
+            MarketQuote stockQuote = tryAddEquityQuote(query, items, debug);
+            if (stockQuote != null) return stockQuote;
             return null;
         }
 
@@ -486,6 +1449,8 @@ public class InternetSearchClient {
             try {
                 MarketQuote q = fetchYahooQuote(label, ys);
                 if (q != null && !q.price.isEmpty()) {
+                    MarketQuote converted = maybeConvertPreciousMetalQuote(query, q, label, debug, callback);
+                    if (converted != null) q = converted;
                     addMarketQuoteItem(q, items);
                     return q;
                 }
@@ -499,6 +1464,8 @@ public class InternetSearchClient {
             try {
                 MarketQuote q = fetchStooqCsvQuote(label, ss);
                 if (q != null && !q.price.isEmpty()) {
+                    MarketQuote converted = maybeConvertPreciousMetalQuote(query, q, label, debug, callback);
+                    if (converted != null) q = converted;
                     addMarketQuoteItem(q, items);
                     return q;
                 }
@@ -509,6 +1476,365 @@ public class InternetSearchClient {
 
         debug.add("structured market quote unavailable; falling back to web snippets");
         return null;
+    }
+
+
+    private MarketQuote maybeConvertPreciousMetalQuote(String query, MarketQuote baseQuote, String metalLabel, List<String> debug, StatusCallback callback) {
+        if (baseQuote == null) return null;
+        String targetCurrency = requestedCurrency(query);
+        String targetUnit = requestedPreciousMetalUnit(query);
+        boolean requestedConversion = !targetCurrency.isEmpty() || !targetUnit.isEmpty();
+        if (!requestedConversion) return null;
+
+        String sourceCurrency = baseQuote.currency.isEmpty() ? "USD" : baseQuote.currency.toUpperCase(Locale.US);
+        if (targetCurrency.isEmpty()) targetCurrency = sourceCurrency;
+        if (targetUnit.isEmpty()) targetUnit = "troy ounce";
+
+        double sourcePricePerTroyOunce = parseFlexibleDouble(baseQuote.price);
+        if (Double.isNaN(sourcePricePerTroyOunce) || sourcePricePerTroyOunce <= 0) {
+            debug.add("precious-metal conversion skipped: base quote was not numeric");
+            return null;
+        }
+
+        double fx = 1.0;
+        String fxDate = "";
+        String fxProvider = "";
+        if (!sourceCurrency.equalsIgnoreCase(targetCurrency)) {
+            try {
+                notifyStatus(callback, "Search: fetching Frankfurter FX rate " + sourceCurrency + " → " + targetCurrency);
+                FxRate rate = fetchFrankfurterRate(sourceCurrency, targetCurrency);
+                fx = rate.rate;
+                fxDate = rate.date;
+                fxProvider = rate.provider;
+            } catch (Exception e) {
+                debug.add("Frankfurter FX conversion failed " + sourceCurrency + "→" + targetCurrency + ": " + e.getClass().getSimpleName() + " " + shorten(e.getMessage(), 80));
+                return null;
+            }
+        }
+
+        double convertedPerTargetUnit = sourcePricePerTroyOunce * fx / gramsPerRequestedUnit(targetUnit);
+        String unitLabel = preciousMetalUnitLabel(targetUnit);
+        String currencyUnit = targetCurrency + "/" + unitLabel;
+        String convertedPrice = formatConvertedPrice(convertedPerTargetUnit, targetCurrency, unitLabel);
+        String baseUnitPrice = formatPrice(sourcePricePerTroyOunce) + " " + sourceCurrency + "/troy oz";
+        String fxText = sourceCurrency.equalsIgnoreCase(targetCurrency)
+                ? "no FX conversion needed"
+                : "FX " + sourceCurrency + "→" + targetCurrency + " = " + formatFxRate(fx) + (fxDate.isEmpty() ? "" : " on " + fxDate);
+        String formula = preciousMetalFormula(baseUnitPrice, fx, targetUnit);
+        String provider = baseQuote.provider + (fxProvider.isEmpty() ? "" : " + " + fxProvider);
+        String extra = clean("Converted from a troy-ounce metal quote. 1 troy ounce = 31.1034768 g. " + fxText + ". Formula: " + formula + ". " + baseQuote.extra);
+        String answer = metalLabel + ": about " + convertedPrice + " " + currencyUnit +
+                (baseQuote.timestamp.isEmpty() ? "" : " (latest available metal quote: " + baseQuote.timestamp + ")") +
+                (fxDate.isEmpty() ? "" : ". FX date: " + fxDate) +
+                ". Calculation: " + formula + ". Source: " + provider + ". Market/FX data may be delayed.";
+        return new MarketQuote(metalLabel + " per " + unitLabel, convertedPrice, currencyUnit, baseQuote.timestamp, provider, baseQuote.url, extra, answer);
+    }
+
+    private static class FxRate {
+        final double rate;
+        final String date;
+        final String provider;
+
+        FxRate(double rate, String date, String provider) {
+            this.rate = rate;
+            this.date = clean(date);
+            this.provider = clean(provider);
+        }
+    }
+
+    private FxRate fetchFrankfurterRate(String from, String to) throws Exception {
+        String source = clean(from).toUpperCase(Locale.US);
+        String target = clean(to).toUpperCase(Locale.US);
+        if (source.equals(target)) return new FxRate(1.0, "", "Frankfurter FX API");
+
+        // Frankfurter v2 uses `from` and `to` as DATE RANGE parameters on /v2/rates.
+        // Passing `from=USD&to=EUR` causes HTTP 422 "invalid date".
+        // Correct v2 single-pair endpoint: /v2/rate/{base}/{quote}.
+        String encSource = URLEncoder.encode(source, StandardCharsets.UTF_8.name());
+        String encTarget = URLEncoder.encode(target, StandardCharsets.UTF_8.name());
+        List<String> urls = new ArrayList<>();
+        urls.add("https://api.frankfurter.dev/v2/rate/" + encSource + "/" + encTarget);
+        urls.add("https://api.frankfurter.dev/v2/rates?base=" + encSource + "&quotes=" + encTarget);
+        // Backward-compatible fallback because the project docs say v1 remains available.
+        urls.add("https://api.frankfurter.dev/v1/latest?from=" + encSource + "&to=" + encTarget);
+        urls.add("https://api.frankfurter.app/latest?from=" + encSource + "&to=" + encTarget);
+
+        Exception last = null;
+        for (String url : urls) {
+            try {
+                String text = downloadText(url, "application/json,text/plain,*/*", 120000).text;
+                FxRate parsed = parseFrankfurterRate(text, source, target);
+                if (parsed != null && parsed.rate > 0) return parsed;
+                last = new IllegalStateException("missing FX rate in Frankfurter response from " + url);
+            } catch (Exception e) {
+                last = e;
+            }
+        }
+        if (last != null) throw last;
+        throw new IllegalStateException("missing FX rate for " + source + "→" + target);
+    }
+
+    private FxRate parseFrankfurterRate(String text, String source, String target) throws Exception {
+        String body = clean(text);
+        if (body.isEmpty()) throw new IllegalStateException("empty Frankfurter response");
+
+        // v2 /rate/{base}/{quote}: {"date":"...","base":"USD","quote":"EUR","rate":0.85}
+        if (body.startsWith("{")) {
+            JSONObject root = new JSONObject(body);
+            double directRate = root.optDouble("rate", Double.NaN);
+            String quote = root.optString("quote", "").toUpperCase(Locale.US);
+            if (!Double.isNaN(directRate) && directRate > 0 && (quote.isEmpty() || quote.equals(target))) {
+                return new FxRate(directRate, root.optString("date", ""), "Frankfurter FX API");
+            }
+
+            // v1 fallback: {"amount":1,"base":"USD","date":"...","rates":{"EUR":0.85}}
+            JSONObject ratesObject = root.optJSONObject("rates");
+            if (ratesObject != null && !ratesObject.isNull(target)) {
+                double value = ratesObject.optDouble(target, Double.NaN);
+                if (!Double.isNaN(value) && value > 0) {
+                    return new FxRate(value, root.optString("date", ""), "Frankfurter FX API");
+                }
+            }
+            throw new IllegalStateException("Frankfurter response did not contain " + source + "→" + target + " rate");
+        }
+
+        // v2 /rates?base=USD&quotes=EUR returns an array of pair records.
+        // Example: [{"date":"2024-01-15","base":"USD","quote":"EUR","rate":0.91}]
+        if (body.startsWith("[")) {
+            JSONArray rows = new JSONArray(body);
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject row = rows.optJSONObject(i);
+                if (row == null) continue;
+                String base = row.optString("base", "").toUpperCase(Locale.US);
+                String quote = row.optString("quote", "").toUpperCase(Locale.US);
+                if ((!base.isEmpty() && !base.equals(source)) || (!quote.isEmpty() && !quote.equals(target))) continue;
+                double value = row.optDouble("rate", Double.NaN);
+                if (!Double.isNaN(value) && value > 0) {
+                    return new FxRate(value, row.optString("date", ""), "Frankfurter FX API");
+                }
+            }
+            throw new IllegalStateException("Frankfurter array response did not contain " + source + "→" + target + " rate");
+        }
+
+        throw new IllegalStateException("unexpected Frankfurter response: " + shorten(body, 120));
+    }
+
+    private static String requestedCurrency(String query) {
+        String l = clean(query).toLowerCase(Locale.US);
+        if (containsAny(l, " euro", " euros", " eur", "€", "in euro", "in eur")) return "EUR";
+        if (containsAny(l, " dollar", " dollars", " usd", "$", "in usd")) return "USD";
+        if (containsAny(l, " pound", " pounds", " gbp", "£")) return "GBP";
+        if (containsAny(l, " chf", "swiss franc")) return "CHF";
+        return "";
+    }
+
+    private static String requestedPreciousMetalUnit(String query) {
+        String l = clean(query).toLowerCase(Locale.US);
+        if (containsAny(l, " per gram", " gram", " grams", " gramm", " pro gramm", " /g", " eur/g", " euro/g", " g ")) return "gram";
+        if (containsAny(l, " kilogram", " kilograms", " kilo", " kg", " /kg")) return "kilogram";
+        if (containsAny(l, " ounce", " ounces", " oz", " troy")) return "troy ounce";
+        return "";
+    }
+
+    private static double gramsPerRequestedUnit(String unit) {
+        String u = clean(unit).toLowerCase(Locale.US);
+        if (u.equals("gram")) return 31.1034768;
+        if (u.equals("kilogram")) return 31.1034768 / 1000.0;
+        return 1.0;
+    }
+
+    private static String preciousMetalUnitLabel(String unit) {
+        String u = clean(unit).toLowerCase(Locale.US);
+        if (u.equals("kilogram")) return "kg";
+        if (u.equals("gram")) return "g";
+        return "troy oz";
+    }
+
+    private static String preciousMetalFormula(String baseUnitPrice, double fx, String unit) {
+        String u = clean(unit).toLowerCase(Locale.US);
+        String fxText = formatFxRate(fx);
+        if (u.equals("gram")) return baseUnitPrice + " × " + fxText + " ÷ 31.1034768";
+        if (u.equals("kilogram")) return baseUnitPrice + " × " + fxText + " × 1000 ÷ 31.1034768";
+        return baseUnitPrice + " × " + fxText;
+    }
+
+    private static double parseFlexibleDouble(String value) {
+        String s = clean(value).replace(" ", "");
+        if (s.isEmpty()) return Double.NaN;
+        if (s.contains(",") && s.contains(".")) {
+            s = s.replace(",", "");
+        } else if (s.contains(",") && !s.contains(".")) {
+            s = s.replace(",", ".");
+        }
+        s = s.replaceAll("[^0-9+\\-.Ee]", "");
+        try {
+            return Double.parseDouble(s);
+        } catch (Exception ignored) {
+            return Double.NaN;
+        }
+    }
+
+    private static String formatConvertedPrice(double v, String currency, String unitLabel) {
+        if (Double.isNaN(v)) return "";
+        if ("g".equals(unitLabel)) return String.format(Locale.US, "%.2f", v);
+        if ("kg".equals(unitLabel)) return String.format(Locale.US, "%,.2f", v);
+        return formatPrice(v);
+    }
+
+    private static String formatFxRate(double v) {
+        if (Double.isNaN(v)) return "";
+        if (v >= 10) return String.format(Locale.US, "%.4f", v);
+        if (v >= 1) return String.format(Locale.US, "%.5f", v);
+        return String.format(Locale.US, "%.6f", v);
+    }
+
+    private static boolean shouldReturnStructuredMarketOnly(String query) {
+        String l = clean(query).toLowerCase(Locale.US);
+        if (containsAny(l, "why", "reason", "analysis", "forecast", "prediction", "news", "compare", "trend")) return false;
+        if (looksPreciousMetalPriceQuestion(l)) return true;
+        if (containsAny(l, "what is", "how much", "current", "actual", "latest", "live", "today", "now", "price", "rate", "quote", "kurs", "preis")) return true;
+        return l.split("\\s+").length <= 6;
+    }
+
+    private MarketQuote tryAddEquityQuote(String query, List<SearchItem> items, List<String> debug) {
+        List<String[]> candidates = stockQuoteCandidates(query);
+        if (candidates.isEmpty()) return null;
+
+        addEquityFinanceSourceItems(candidates, items);
+
+        for (String[] c : candidates) {
+            String symbol = c[0];
+            String label = c[1];
+            try {
+                MarketQuote q = fetchYahooQuote(label, symbol);
+                if (q != null && !q.price.isEmpty()) {
+                    addMarketQuoteItem(q, items);
+                    return q;
+                }
+            } catch (Exception e) {
+                debug.add("Yahoo equity quote failed for " + symbol + ": " + e.getClass().getSimpleName() + " " + shorten(e.getMessage(), 70));
+            }
+        }
+
+        for (String[] c : candidates) {
+            String symbol = c[0];
+            String label = c[1];
+            String stooq = c.length > 2 && !c[2].isEmpty() ? c[2] : symbol.toLowerCase(Locale.US) + ".us";
+            try {
+                MarketQuote q = fetchStooqCsvQuote(label, stooq);
+                if (q != null && !q.price.isEmpty()) {
+                    addMarketQuoteItem(q, items);
+                    return q;
+                }
+            } catch (Exception e) {
+                debug.add("Stooq equity quote failed for " + stooq + ": " + e.getClass().getSimpleName() + " " + shorten(e.getMessage(), 70));
+            }
+        }
+
+        debug.add("structured equity quote unavailable; falling back to DDG/finance search snippets");
+        return null;
+    }
+
+    private void addEquityFinanceSourceItems(List<String[]> candidates, List<SearchItem> items) {
+        Set<String> seen = new LinkedHashSet<>();
+        for (SearchItem existing : items) {
+            if (!existing.url.isEmpty()) seen.add(normalizeKeyUrl(existing.url));
+        }
+        int addedSymbols = 0;
+        for (String[] c : candidates) {
+            if (addedSymbols >= 2) break;
+            String symbol = clean(c[0]).toUpperCase(Locale.US);
+            String label = clean(c[1]);
+            if (symbol.isEmpty()) continue;
+            addSearchItemIfNew(symbol + ": " + label + " - CNBC quote",
+                    "Current stock quote page for " + symbol + ".",
+                    "https://www.cnbc.com/quotes/" + symbol,
+                    "Finance quote source", items, seen);
+            addSearchItemIfNew(label + " | Robinhood",
+                    "Stock price, market cap, and quote details for " + symbol + ".",
+                    "https://robinhood.com/us/en/stocks/" + symbol + "/",
+                    "Finance quote source", items, seen);
+            addSearchItemIfNew(symbol + " stock quote - CNN Markets",
+                    "Stock quote, financial information, forecast, and company news for " + symbol + ".",
+                    "https://www.cnn.com/markets/stocks/" + symbol,
+                    "Finance quote source", items, seen);
+            addSearchItemIfNew(symbol + " stock quote - Fidelity",
+                    "Stock quote summary for " + symbol + ".",
+                    "https://digital.fidelity.com/prgw/digital/research/quote/dashboard/summary?symbol=" + symbol,
+                    "Finance quote source", items, seen);
+            addSearchItemIfNew(symbol + " stock chart - TradingView",
+                    "Live market chart and stock quote overview for " + symbol + ".",
+                    "https://www.tradingview.com/symbols/NASDAQ-" + symbol + "/",
+                    "Finance quote source", items, seen);
+            addedSymbols++;
+        }
+    }
+
+    private List<String[]> stockQuoteCandidates(String query) {
+        String lower = clean(query).toLowerCase(Locale.US);
+        List<String[]> out = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+        if (!looksEquityQuoteQuestion(lower)) return out;
+
+        addKnownStockCandidates(lower, out, seen);
+
+        Matcher tickerInParentheses = Pattern.compile("(?i)\\(([a-z]{1,5}(?:\\.[a-z]{1,2})?)\\)").matcher(query == null ? "" : query);
+        while (tickerInParentheses.find()) addStockCandidate(tickerInParentheses.group(1), tickerInParentheses.group(1).toUpperCase(Locale.US) + " stock price", out, seen);
+
+        Matcher explicitTicker = Pattern.compile("(?i)\\b(?:nasdaq|nyse|amex|ticker|symbol)[:\\s-]+([a-z]{1,6}(?:\\.[a-z]{1,2})?)\\b").matcher(query == null ? "" : query);
+        while (explicitTicker.find()) addStockCandidate(explicitTicker.group(1), explicitTicker.group(1).toUpperCase(Locale.US) + " stock price", out, seen);
+
+        Matcher word = Pattern.compile("(?i)\\b[a-z]{1,6}(?:\\.[a-z]{1,2})?\\b").matcher(query == null ? "" : query);
+        while (word.find() && out.size() < 8) {
+            String token = word.group();
+            String t = token.toLowerCase(Locale.US);
+            if (isStockQueryStopWord(t)) continue;
+            // For queries such as "tsla stock price" or "ibm share price", try the token as a ticker.
+            if (t.length() <= 5 || token.contains(".")) addStockCandidate(token, token.toUpperCase(Locale.US) + " stock price", out, seen);
+        }
+        return out;
+    }
+
+    private void addKnownStockCandidates(String lower, List<String[]> out, Set<String> seen) {
+        if (containsAny(lower, "tesla", "tsla")) addStockCandidate("TSLA", "Tesla stock price", out, seen);
+        if (containsAny(lower, "apple", "aapl")) addStockCandidate("AAPL", "Apple stock price", out, seen);
+        if (containsAny(lower, "microsoft", "msft")) addStockCandidate("MSFT", "Microsoft stock price", out, seen);
+        if (containsAny(lower, "nvidia", "nvda")) addStockCandidate("NVDA", "NVIDIA stock price", out, seen);
+        if (containsAny(lower, "amazon", "amzn")) addStockCandidate("AMZN", "Amazon stock price", out, seen);
+        if (containsAny(lower, "alphabet", "google", "googl")) addStockCandidate("GOOGL", "Alphabet stock price", out, seen);
+        if (containsAny(lower, "meta", "facebook")) addStockCandidate("META", "Meta stock price", out, seen);
+        if (containsAny(lower, "netflix", "nflx")) addStockCandidate("NFLX", "Netflix stock price", out, seen);
+        if (containsAny(lower, "amd", "advanced micro devices")) addStockCandidate("AMD", "AMD stock price", out, seen);
+        if (containsAny(lower, "intel", "intc")) addStockCandidate("INTC", "Intel stock price", out, seen);
+        if (containsAny(lower, "palantir", "pltr")) addStockCandidate("PLTR", "Palantir stock price", out, seen);
+        if (containsAny(lower, "broadcom", "avgo")) addStockCandidate("AVGO", "Broadcom stock price", out, seen);
+        if (containsAny(lower, "ibm")) addStockCandidate("IBM", "IBM stock price", out, seen);
+        if (containsAny(lower, "oracle", "orcl")) addStockCandidate("ORCL", "Oracle stock price", out, seen);
+        if (containsAny(lower, "salesforce", "crm")) addStockCandidate("CRM", "Salesforce stock price", out, seen);
+        if (containsAny(lower, "berkshire", "brk.b", "brk-b")) addStockCandidate("BRK-B", "Berkshire Hathaway stock price", out, seen);
+    }
+
+    private void addStockCandidate(String symbol, String label, List<String[]> out, Set<String> seen) {
+        String s = clean(symbol).toUpperCase(Locale.US).replace('.', '-');
+        if (s.isEmpty() || !s.matches("[A-Z0-9-]{1,8}")) return;
+        if (!seen.add(s)) return;
+        out.add(new String[]{s, clean(label), s.toLowerCase(Locale.US) + ".us"});
+    }
+
+    private static boolean looksEquityQuoteQuestion(String lower) {
+        String l = clean(lower).toLowerCase(Locale.US);
+        return containsAny(l, " stock", "stocks", " share", "shares", "equity", "nasdaq", "nyse", "ticker", "quote")
+                || (containsAny(l, "price", "market") && l.matches(".*\\b[a-z]{1,6}\\b.*"));
+    }
+
+    private static boolean isStockQueryStopWord(String token) {
+        String t = token == null ? "" : token.toLowerCase(Locale.US);
+        return containsAny(" " + t + " ",
+                " stock ", " stocks ", " price ", " quote ", " quotes ", " share ", " shares ", " market ",
+                " current ", " latest ", " live ", " today ", " now ", " what ", " is ", " the ", " for ",
+                " nasdaq ", " nyse ", " company ", " inc ", " corp ", " corporation ", " value ", " usd ",
+                " tesla ", " apple ", " microsoft ", " nvidia ", " amazon ", " alphabet ", " google ",
+                " facebook ", " netflix ", " intel ", " palantir ", " broadcom ", " oracle ", " salesforce ");
     }
 
     private void addMarketQuoteItem(MarketQuote quote, List<SearchItem> items) {
@@ -541,8 +1867,15 @@ public class InternetSearchClient {
         long epoch = meta.optLong("regularMarketTime", 0L);
         String timestamp = epoch > 0 ? formatEpoch(epoch) : "";
         String yahooName = meta.optString("symbol", symbol);
-        String extra = yahooName.equals(symbol) ? "" : ("Yahoo symbol " + yahooName);
-        return new MarketQuote(label + " (" + symbol + ")", formatPrice(price), currency, timestamp, "Yahoo Finance chart API", "https://finance.yahoo.com/quote/" + enc, extra);
+        String exchange = firstNonEmpty(meta.optString("fullExchangeName", ""), meta.optString("exchangeName", ""));
+        String marketState = meta.optString("marketState", "");
+        String instrumentType = meta.optString("instrumentType", "");
+        StringBuilder extra = new StringBuilder();
+        if (!yahooName.equals(symbol)) extra.append("Yahoo symbol ").append(yahooName).append(". ");
+        if (!exchange.isEmpty()) extra.append("Exchange: ").append(exchange).append(". ");
+        if (!marketState.isEmpty()) extra.append("Market state: ").append(marketState).append(". ");
+        if (!instrumentType.isEmpty()) extra.append("Instrument type: ").append(instrumentType).append(". ");
+        return new MarketQuote(label + " (" + symbol + ")", formatPrice(price), currency, timestamp, "Yahoo Finance chart API", "https://finance.yahoo.com/quote/" + enc, extra.toString());
     }
 
     private MarketQuote fetchStooqCsvQuote(String label, String symbol) throws Exception {
@@ -580,6 +1913,7 @@ public class InternetSearchClient {
             if (opened >= maxOpenedLinks) break;
             if (!isFetchableUrl(item.url)) continue;
             if (item.source.equals("Structured market quote")) continue;
+            if (item.source.equals("Structured weather forecast")) continue;
             if (item.source.equals("Google News RSS")) continue;
             if (!item.chunks.isEmpty() && item.fetchStatus.equals("instant answer")) continue;
 
@@ -738,8 +2072,17 @@ public class InternetSearchClient {
         if (item.source.contains("DuckDuckGo HTML")) score += 1.2;
         if (item.source.contains("DuckDuckGo Lite")) score += 0.8;
         if (item.source.contains("Google News")) score += looksCurrentQuestion(query) ? 1.0 : -0.4;
+        if (looksEquityQuoteQuestion(query.toLowerCase(Locale.US)) && isFinanceQuoteSource(item)) score += 2.8;
         if (!item.snippet.isEmpty()) score += 0.3;
         return score;
+    }
+
+    private static boolean isFinanceQuoteSource(SearchItem item) {
+        String text = clean(item.title + " " + item.url).toLowerCase(Locale.US);
+        return containsAny(text,
+                "cnbc.com/quotes", "finance.yahoo.com/quote", "robinhood.com", "fidelity.com", "cnn.com/markets/stocks",
+                "marketwatch.com", "nasdaq.com/market-activity/stocks", "tradingview.com/symbols", "investing.com/equities",
+                "finanzen.net/aktien", "hl.co.uk/shares");
     }
 
     private void addSnippetFallbackChunks(String query, List<SearchItem> items, List<TextChunk> out, int maxChunks) {
@@ -757,7 +2100,7 @@ public class InternetSearchClient {
         p.append("WEB RAG CONTEXT\nQuery: ").append(shorten(query, 180)).append("\n");
         if (!clean(directAnswer).isEmpty()) {
             p.append("DETERMINISTIC STRUCTURED ANSWER: ").append(shorten(directAnswer, 420)).append("\n");
-            p.append("For live price/rate questions, use this structured answer first and cite [S1]. Do not replace it with news snippets.\n");
+            p.append("For live price/rate/weather/currency/calculation questions, use this structured answer first and cite [S1]. Do not replace it with news or generic web snippets.\n");
         }
         p.append("Instructions:\n");
         p.append("- Answer only from the evidence. Cite text as [S1], [S2].\n");
@@ -790,8 +2133,11 @@ public class InternetSearchClient {
     }
 
     private String buildDisplayText(List<TextChunk> chunks, List<ImageSource> images, List<String> debug, String directAnswer, SearchOptions options) {
-        StringBuilder d = new StringBuilder("Web RAG: structured data → search → open pages → extract text/images → chunk → rank.\n");
-        d.append("Search settings: max results ").append(options.maxResults).append(", ").append(options.describeTimeLimit()).append(".\n\n");
+        StringBuilder d = new StringBuilder("Agentic RAG: plan → structured tools → search fallback → open pages → extract text/images → chunk → rank.\n");
+        d.append("Search settings: max results ").append(options.maxResults).append(", ").append(options.describeTimeLimit()).append(".\n");
+        String planLine = extractToolPlanDebug(debug);
+        if (!planLine.isEmpty()) d.append("Tool plan: ").append(planLine).append("\n");
+        d.append("\n");
         if (!clean(directAnswer).isEmpty()) {
             d.append("DIRECT ANSWER: ").append(directAnswer).append("\n\n");
         }
@@ -825,6 +2171,18 @@ public class InternetSearchClient {
         }
         if (!debug.isEmpty()) d.append("\nNotes: ").append(shorten(join(debug, "; "), 500));
         return d.toString().trim();
+    }
+
+
+    private static String extractToolPlanDebug(List<String> debug) {
+        if (debug == null) return "";
+        for (String line : debug) {
+            String cleaned = clean(line);
+            if (cleaned.toLowerCase(Locale.US).startsWith("tool plan:")) {
+                return clean(cleaned.substring("tool plan:".length()));
+            }
+        }
+        return "";
     }
 
     private double scoreText(String text, String hint, List<String> terms, String fullQuery) {
@@ -1179,6 +2537,16 @@ public class InternetSearchClient {
         if (Math.abs(v) >= 1000) return String.format(Locale.US, "%,.2f", v);
         if (Math.abs(v) >= 10) return String.format(Locale.US, "%.2f", v);
         return String.format(Locale.US, "%.5f", v);
+    }
+
+    private static String formatAmount(double v) {
+        if (Double.isNaN(v) || Double.isInfinite(v)) return "";
+        String formatted;
+        double av = Math.abs(v);
+        if (av >= 1000) formatted = String.format(Locale.US, "%,.2f", v);
+        else if (av >= 1) formatted = String.format(Locale.US, "%.2f", v);
+        else formatted = String.format(Locale.US, "%.6f", v);
+        return formatted.replaceAll("(\\.[0-9]*?)0+$", "$1").replaceAll("\\.$", "");
     }
 
     private static String[] splitCsvOrSemicolon(String line) {
