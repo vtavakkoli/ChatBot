@@ -538,7 +538,7 @@ public class InternetSearchClient {
             );
         }
 
-        if (directQuote != null && shouldReturnStructuredMarketOnly(q)) {
+        if (directQuote != null && (!directQuote.answerOverride.isEmpty() || shouldReturnStructuredMarketOnly(q))) {
             debug.add("structured market data available; generic web search skipped to avoid stale market snippets");
             List<SearchItem> uniqueMarket = rankSearchItems(dedupe(items, candidateLimit), q);
             List<TextChunk> marketChunks = rankChunks(uniqueMarket, maxTopChunks);
@@ -795,8 +795,12 @@ public class InternetSearchClient {
         // a plain EUR→? currency converter.
         if (looksMarketDataQuestion(lower) || looksPreciousMetalPriceQuestion(query) || llmTool.equals("market")
                 || (llmTool.equals("currency") && looksPreciousMetalPriceQuestion(query))) {
-            String marketReason = looksPreciousMetalPriceQuestion(query)
+            String marketReason = looksMarketComparisonQuestion(query)
+                    ? "multi-asset comparison requires multiple structured market quotes and deterministic math"
+                    : looksPreciousMetalPriceQuestion(query)
                     ? "precious metal price requires market quote + FX/unit conversion"
+                    : looksOilPriceQuestion(query)
+                    ? "oil/commodity price requires structured market quote data"
                     : "market quote requires structured quote data";
             return new ToolPlan(
                     false,
@@ -850,7 +854,7 @@ public class InternetSearchClient {
         if (containsAny(p, "currency", "currency_converter", "fx", "exchange_rate", "convert_currency")) return "currency";
         if (containsAny(p, "weather", "forecast", "umbrella", "rain")) return "weather";
         if (containsAny(p, "calculator", "math", "arithmetic")) return "calculator";
-        if (containsAny(p, "market", "quote", "stock", "metal", "gold", "silver", "crypto")) return "market";
+        if (containsAny(p, "market", "quote", "stock", "metal", "commodity", "commodities", "gold", "silver", "oil", "crude", "brent", "wti", "crypto")) return "market";
         if (containsAny(p, "web", "search")) return "web";
         return "";
     }
@@ -985,7 +989,8 @@ public class InternetSearchClient {
     private static boolean looksMarketDataQuestion(String lower) {
         String l = clean(lower).toLowerCase(Locale.US);
         return looksEquityQuoteQuestion(l) || containsAny(l,
-                "gold", "silver", "xau", "xag", "bitcoin", "btc", "ethereum", "eth",
+                "gold", "silver", "xau", "xag", "oil", "crude", "wti", "brent", "petroleum", "cl=f", "bz=f",
+                "bitcoin", "btc", "ethereum", "eth",
                 "eur usd", "eurusd", "euro dollar", "exchange rate", "fx rate", "currency rate");
     }
 
@@ -998,6 +1003,29 @@ public class InternetSearchClient {
         return containsAny(l,
                 "price", "preis", "kurs", "rate", "quote", "actual", "current", "latest", "live", "today", "now",
                 "euro", "eur", "€", "usd", "dollar", "per gram", "gram", "grams", "g", "/g", "ounce", "oz", "kg", "kilogram");
+    }
+
+    private static boolean looksOilPriceQuestion(String query) {
+        String l = clean(query).toLowerCase(Locale.US);
+        if (!containsAny(l, "oil", "crude", "wti", "brent", "petroleum", "cl=f", "bz=f")) return false;
+        return containsAny(l,
+                "price", "kurs", "rate", "quote", "actual", "current", "latest", "live", "today", "now",
+                "compare", "compared", "versus", "vs", "against", "difference", "ratio", "increase", "decrease", "higher", "lower");
+    }
+
+    private static boolean looksMarketComparisonQuestion(String query) {
+        String l = clean(query).toLowerCase(Locale.US);
+        boolean comparisonWord = containsAny(l,
+                "compare", "compared", "comparison", "versus", " vs ", "against", "than", "relative", "ratio", "difference", "increase", "decrease", "higher", "lower");
+        if (!comparisonWord) return false;
+        int assets = 0;
+        if (containsAny(l, "gold", "xau")) assets++;
+        if (containsAny(l, "silver", "xag")) assets++;
+        if (containsAny(l, "oil", "crude", "wti", "brent", "petroleum", "cl=f", "bz=f")) assets++;
+        if (containsAny(l, "bitcoin", "btc")) assets++;
+        if (containsAny(l, "ethereum", "eth")) assets++;
+        if (looksEquityQuoteQuestion(l)) assets++;
+        return assets >= 2;
     }
 
     private static boolean looksWeatherQuestion(String query) {
@@ -1411,8 +1439,163 @@ public class InternetSearchClient {
         }
     }
 
+    private MarketQuote tryAddMarketComparisonQuote(String query, List<SearchItem> items, List<String> debug, StatusCallback callback) {
+        if (!looksMarketComparisonQuestion(query)) return null;
+        String lower = clean(query).toLowerCase(Locale.US);
+        List<MarketQuote> quotes = new ArrayList<>();
+
+        if (containsAny(lower, "oil", "crude", "wti", "petroleum", "cl=f") || (containsAny(lower, "oil", "crude") && !containsAny(lower, "brent"))) {
+            MarketQuote oil = fetchFirstStructuredQuote("WTI crude oil price", new String[]{"CL=F"}, new String[]{"cl.f", "d:cl.f"}, debug);
+            if (oil != null) quotes.add(withUnitHint(oil, "per barrel"));
+        }
+        if (containsAny(lower, "brent", "bz=f")) {
+            MarketQuote brent = fetchFirstStructuredQuote("Brent crude oil price", new String[]{"BZ=F"}, new String[]{"bz.f", "d:bz.f"}, debug);
+            if (brent != null) quotes.add(withUnitHint(brent, "per barrel"));
+        }
+        if (containsAny(lower, "gold", "xau")) {
+            MarketQuote gold = fetchFirstStructuredQuote("Gold price", new String[]{"XAUUSD=X", "GC=F"}, new String[]{"xauusd", "d:xauusd", "gc.f"}, debug);
+            if (gold != null) quotes.add(withUnitHint(gold, "per troy oz"));
+        }
+        if (containsAny(lower, "silver", "xag")) {
+            MarketQuote silver = fetchFirstStructuredQuote("Silver price", new String[]{"XAGUSD=X", "SI=F"}, new String[]{"xagusd", "d:xagusd", "si.f"}, debug);
+            if (silver != null) quotes.add(withUnitHint(silver, "per troy oz"));
+        }
+        if (containsAny(lower, "bitcoin", "btc")) {
+            MarketQuote btc = fetchFirstStructuredQuote("Bitcoin price", new String[]{"BTC-USD"}, new String[]{"btcusd"}, debug);
+            if (btc != null) quotes.add(btc);
+        }
+        if (containsAny(lower, "ethereum", "eth")) {
+            MarketQuote eth = fetchFirstStructuredQuote("Ethereum price", new String[]{"ETH-USD"}, new String[]{"ethusd"}, debug);
+            if (eth != null) quotes.add(eth);
+        }
+
+        if (quotes.size() < 2) {
+            debug.add("market comparison requested, but fewer than two structured asset quotes were available");
+            return null;
+        }
+
+        MarketQuote combined = buildMarketComparisonQuote(query, quotes);
+        addMarketQuoteItem(combined, items);
+        return combined;
+    }
+
+    private MarketQuote withUnitHint(MarketQuote quote, String unitHint) {
+        if (quote == null) return null;
+        String extra = quote.extra;
+        if (!clean(unitHint).isEmpty() && !extra.toLowerCase(Locale.US).contains(unitHint.toLowerCase(Locale.US))) {
+            extra = clean(extra + " Unit: " + unitHint + ".");
+        }
+        return new MarketQuote(quote.label, quote.price, quote.currency, quote.timestamp, quote.provider, quote.url, extra, quote.answerOverride);
+    }
+
+    private MarketQuote fetchFirstStructuredQuote(String label, String[] yahooSymbols, String[] stooqSymbols, List<String> debug) {
+        for (String ys : yahooSymbols) {
+            try {
+                MarketQuote q = fetchYahooQuote(label, ys);
+                if (q != null && !q.price.isEmpty()) return q;
+            } catch (Exception e) {
+                debug.add("Yahoo quote failed for " + ys + ": " + e.getClass().getSimpleName() + " " + shorten(e.getMessage(), 70));
+            }
+        }
+        for (String ss : stooqSymbols) {
+            try {
+                MarketQuote q = fetchStooqCsvQuote(label, ss);
+                if (q != null && !q.price.isEmpty()) return q;
+            } catch (Exception e) {
+                debug.add("Stooq quote failed for " + ss + ": " + e.getClass().getSimpleName() + " " + shorten(e.getMessage(), 70));
+            }
+        }
+        return null;
+    }
+
+    private MarketQuote buildMarketComparisonQuote(String query, List<MarketQuote> quotes) {
+        MarketQuote first = quotes.get(0);
+        MarketQuote second = quotes.get(1);
+        double firstPrice = parseFlexibleDouble(first.price);
+        double secondPrice = parseFlexibleDouble(second.price);
+        String firstCurrency = first.currency.isEmpty() ? "USD" : first.currency;
+        String secondCurrency = second.currency.isEmpty() ? "USD" : second.currency;
+        String provider = joinProviders(quotes);
+        String timestamp = latestTimestamp(quotes);
+        StringBuilder answer = new StringBuilder();
+        answer.append("Current market comparison:\n");
+        for (MarketQuote q : quotes) {
+            answer.append("- ").append(cleanAssetLabel(q.label)).append(": ").append(q.price);
+            if (!q.currency.isEmpty()) answer.append(" ").append(q.currency);
+            String unit = unitHintFromQuote(q);
+            if (!unit.isEmpty()) answer.append(" ").append(unit);
+            if (!q.timestamp.isEmpty()) answer.append(" (latest: ").append(q.timestamp).append(")");
+            answer.append("\n");
+        }
+        if (!Double.isNaN(firstPrice) && firstPrice > 0 && !Double.isNaN(secondPrice) && secondPrice > 0 && firstCurrency.equalsIgnoreCase(secondCurrency)) {
+            double ratio = secondPrice / firstPrice;
+            double firstAsPctSecond = firstPrice / secondPrice * 100.0;
+            double firstNeedsPct = (secondPrice / firstPrice - 1.0) * 100.0;
+            answer.append("\nUsing the quoted market units only, ")
+                    .append(cleanAssetLabel(second.label)).append(" is about ").append(formatRatio(ratio)).append("× ")
+                    .append(cleanAssetLabel(first.label)).append(". ")
+                    .append(cleanAssetLabel(first.label)).append(" is about ").append(formatPercent(firstAsPctSecond)).append(" of ")
+                    .append(cleanAssetLabel(second.label)).append(". ");
+            if (containsAny(clean(query).toLowerCase(Locale.US), "increase", "higher", "match")) {
+                answer.append(cleanAssetLabel(first.label)).append(" would need to increase by about ")
+                        .append(formatPercent(firstNeedsPct)).append(" to match the quoted ")
+                        .append(cleanAssetLabel(second.label)).append(" price. ");
+            }
+        }
+        answer.append("\nNote: this is a nominal quote comparison, not a like-for-like physical unit comparison. Oil is quoted per barrel, while gold/silver are usually quoted per troy ounce. Market data may be delayed.");
+        String evidence = "Compared structured market quotes for " + quoteLabels(quotes) + ". " + answer.toString().replace('\n', ' ');
+        return new MarketQuote("Market comparison", "", "", timestamp, provider, first.url, evidence, answer.toString());
+    }
+
+    private static String cleanAssetLabel(String label) {
+        String out = clean(label).replaceAll("\\s*\\([^)]*\\)", "").trim();
+        if (out.toLowerCase(Locale.US).endsWith(" price")) out = out.substring(0, out.length() - 6).trim();
+        return out;
+    }
+
+    private static String unitHintFromQuote(MarketQuote q) {
+        String e = clean(q.extra).toLowerCase(Locale.US);
+        if (e.contains("per barrel")) return "per barrel";
+        if (e.contains("per troy oz")) return "per troy oz";
+        return "";
+    }
+
+    private static String joinProviders(List<MarketQuote> quotes) {
+        LinkedHashSet<String> providers = new LinkedHashSet<>();
+        for (MarketQuote q : quotes) if (!q.provider.isEmpty()) providers.add(q.provider);
+        if (providers.isEmpty()) return "structured market APIs";
+        return String.join(" + ", providers);
+    }
+
+    private static String latestTimestamp(List<MarketQuote> quotes) {
+        for (MarketQuote q : quotes) if (!q.timestamp.isEmpty()) return q.timestamp;
+        return "";
+    }
+
+    private static String quoteLabels(List<MarketQuote> quotes) {
+        List<String> labels = new ArrayList<>();
+        for (MarketQuote q : quotes) labels.add(cleanAssetLabel(q.label));
+        return String.join(" and ", labels);
+    }
+
+    private static String formatRatio(double v) {
+        if (Double.isNaN(v)) return "";
+        if (v >= 100) return String.format(Locale.US, "%.0f", v);
+        if (v >= 10) return String.format(Locale.US, "%.1f", v);
+        return String.format(Locale.US, "%.2f", v);
+    }
+
+    private static String formatPercent(double v) {
+        if (Double.isNaN(v)) return "";
+        if (Math.abs(v) >= 100) return String.format(Locale.US, "%.0f%%", v);
+        if (Math.abs(v) >= 10) return String.format(Locale.US, "%.1f%%", v);
+        return String.format(Locale.US, "%.2f%%", v);
+    }
+
     private MarketQuote tryAddMarketQuote(String query, List<SearchItem> items, List<String> debug, StatusCallback callback) {
         String lower = query.toLowerCase(Locale.US);
+        MarketQuote comparison = tryAddMarketComparisonQuote(query, items, debug, callback);
+        if (comparison != null) return comparison;
         String[] yahooSymbols;
         String[] stooqSymbols;
         String label;
@@ -1426,6 +1609,14 @@ public class InternetSearchClient {
             yahooSymbols = new String[]{"XAGUSD=X", "SI=F"};
             stooqSymbols = new String[]{"xagusd", "d:xagusd", "si.f"};
             label = "Silver price";
+        } else if (containsAny(lower, "brent", "bz=f")) {
+            yahooSymbols = new String[]{"BZ=F"};
+            stooqSymbols = new String[]{"bz.f", "d:bz.f"};
+            label = "Brent crude oil price";
+        } else if (containsAny(lower, "oil", "crude", "wti", "petroleum", "cl=f")) {
+            yahooSymbols = new String[]{"CL=F"};
+            stooqSymbols = new String[]{"cl.f", "d:cl.f"};
+            label = "WTI crude oil price";
         } else if (containsAny(lower, "bitcoin", "btc", "btcusd")) {
             yahooSymbols = new String[]{"BTC-USD"};
             stooqSymbols = new String[]{"btcusd"};
@@ -1451,6 +1642,7 @@ public class InternetSearchClient {
                 if (q != null && !q.price.isEmpty()) {
                     MarketQuote converted = maybeConvertPreciousMetalQuote(query, q, label, debug, callback);
                     if (converted != null) q = converted;
+                    if (label.toLowerCase(Locale.US).contains("oil")) q = withUnitHint(q, "per barrel");
                     addMarketQuoteItem(q, items);
                     return q;
                 }
@@ -1466,6 +1658,7 @@ public class InternetSearchClient {
                 if (q != null && !q.price.isEmpty()) {
                     MarketQuote converted = maybeConvertPreciousMetalQuote(query, q, label, debug, callback);
                     if (converted != null) q = converted;
+                    if (label.toLowerCase(Locale.US).contains("oil")) q = withUnitHint(q, "per barrel");
                     addMarketQuoteItem(q, items);
                     return q;
                 }
@@ -1691,7 +1884,7 @@ public class InternetSearchClient {
     private static boolean shouldReturnStructuredMarketOnly(String query) {
         String l = clean(query).toLowerCase(Locale.US);
         if (containsAny(l, "why", "reason", "analysis", "forecast", "prediction", "news", "compare", "trend")) return false;
-        if (looksPreciousMetalPriceQuestion(l)) return true;
+        if (looksPreciousMetalPriceQuestion(l) || looksOilPriceQuestion(l)) return true;
         if (containsAny(l, "what is", "how much", "current", "actual", "latest", "live", "today", "now", "price", "rate", "quote", "kurs", "preis")) return true;
         return l.split("\\s+").length <= 6;
     }

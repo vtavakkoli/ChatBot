@@ -400,7 +400,7 @@ public class ChatActivity extends AppCompatActivity {
                 "Available tools: " +
                 "weather(location,date) for weather, rain, umbrella; " +
                 "currency(amount,from,to) for money conversion and exchange rates; " +
-                "market(symbol_or_asset,unit,currency) for stock, crypto, gold, silver prices; " +
+                "market(symbol_or_asset,unit,currency) for stock, crypto, gold, silver, oil and commodity prices or comparisons; " +
                 "calculator(expression) for arithmetic; " +
                 "web_search(query) for general knowledge/news. " +
                 "Important examples: 'How much 100 euro to Czech money' => {\"tool\":\"currency\",\"amount\":100,\"from\":\"EUR\",\"to\":\"CZK\"}. " +
