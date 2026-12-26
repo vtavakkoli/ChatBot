@@ -59,9 +59,12 @@ final class McpClient implements AutoCloseable {
                 line.setLength(0);
                 if (field.startsWith("data:")) data.append(field.substring(5)).append('\n');
                 if ((field.isEmpty() || c == -1) && data.length() > 0) {
-                    JSONObject msg = new JSONObject(data.toString());
-                    if (msg.optInt("id", -1) == id) return checked(msg, id);
+                    String payload = data.toString().trim();
                     data.setLength(0);
+                    // An SSE stream can prime the reconnect cursor with an empty data event.
+                    if (payload.isEmpty()) continue;
+                    JSONObject msg = new JSONObject(payload);
+                    if (msg.optInt("id", -1) == id) return checked(msg, id);
                 }
                 if (c == -1) break;
             } else if (c != '\r') line.append((char)c);
