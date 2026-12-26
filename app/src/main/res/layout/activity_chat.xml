@@ -97,9 +97,18 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:checked="true"
-                android:text="Agentic internet search"
+                android:checked="false"
+                android:text="Web search"
                 android:textColor="@color/text_primary" />
+
+            <Button
+                android:id="@+id/mcpButton"
+                android:layout_width="wrap_content"
+                android:layout_height="44dp"
+                android:background="@drawable/bg_secondary_button"
+                android:text="MCP tools"
+                android:textAllCaps="false"
+                android:textColor="@color/primary_dark" />
 
             <CheckBox
                 android:id="@+id/gpuCheckBox"
@@ -193,7 +202,7 @@
         android:layout_height="52dp"
         android:layout_marginTop="8dp"
         android:background="@drawable/bg_primary_button"
-        android:text="Agentic search and answer locally"
+        android:text="Answer locally"
         android:textAllCaps="false"
         android:textColor="@color/white"
         android:textSize="15sp" />
