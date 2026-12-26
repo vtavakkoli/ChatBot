@@ -268,3 +268,9 @@ Third-party libraries and downloadable machine-learning models are governed by t
 - Google AI Edge LiteRT-LM for on-device language model execution.
 - Hugging Face and the `litert-community` model repositories.
 - Open-source Android and Java ecosystem.
+
+## Local chat with MCP tools
+
+Load a compatible local LiteRT model. Web search starts off. Tap **MCP tools**, enter a trusted Streamable HTTP endpoint and choose a tool. Inspect its input schema, enter a JSON object and review the exact call before pressing **Run once**. Tools can have side effects. The app displays the result and attaches up to 1,800 characters to the next on-device answer. Tap **Detach** to discard it. No model-initiated calls are made.
+
+For development, forward an existing server with `adb reverse tcp:8000 tcp:8000` and use http://127.0.0.1:8000/mcp on Android. Remote endpoints require HTTPS. The client supports JSON and SSE responses, sessions, pagination, text and structured results. Use an endpoint without login or embedded credentials. Authentication flows are outside this version.
